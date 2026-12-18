@@ -411,7 +411,7 @@ def test_save_daily_snapshot_second_run_same_day_updates(db, sample_trends):
 
     _save_daily_snapshot(db)
     first_count = len(db.execute(select(FoodTrendSnapshot)).scalars().all())
-    assert first_count == len(sample_trends)
+    assert first_count == len([row for row in sample_trends if row.source != "manual"])
 
     # 模拟第二次爬虫后热度变化
     trend = db.execute(
@@ -433,3 +433,69 @@ def test_save_daily_snapshot_second_run_same_day_updates(db, sample_trends):
         )
     ).scalar_one()
     assert updated.heat_score == 99  # 同日保留最新热度
+
+
+def test_duplicate_titles_do_not_stop_later_sources(db):
+    from sqlalchemy import select
+    from app.crawler.base import FoodTrendItem
+    from app.crawler.scheduler import run_all_crawlers
+    from app.models import FoodTrend
+
+    first = MagicMock(unmatched_titles=[])
+    first.get_source_name.return_value = "toutiao"
+    first.crawl.return_value = [
+        FoodTrendItem("火锅", heat_score=90, post_count=20),
+        FoodTrendItem("火锅", heat_score=40, post_count=800),
+    ]
+    second = MagicMock(unmatched_titles=[])
+    second.get_source_name.return_value = "dailyhot"
+    second.crawl.return_value = [FoodTrendItem("奶茶", heat_score=70)]
+
+    with patch("app.crawler.scheduler.ALL_CRAWLERS", [first, second]):
+        results = run_all_crawlers(db)
+
+    assert [(r.status, r.items_count) for r in results] == [("success", 1), ("success", 1)]
+    rows = db.scalars(select(FoodTrend).order_by(FoodTrend.id)).all()
+    assert [(row.food_name, row.heat_score, row.post_count) for row in rows] == [
+        ("火锅", 90, 20), ("奶茶", 70, 0),
+    ]
+
+
+def test_flush_failure_rolls_back_before_logging_and_continuing(db):
+    from sqlalchemy import select
+    from app.crawler import scheduler
+    from app.crawler.base import FoodTrendItem
+    from app.models import CrawlLog, FoodTrend, FoodDigest
+
+    bad = MagicMock(unmatched_titles=[])
+    bad.get_source_name.return_value = "bad-source"
+    good = MagicMock(unmatched_titles=[])
+    good.get_source_name.return_value = "dailyhot"
+    good.crawl.return_value = [FoodTrendItem("鸡蛋羹", heat_score=80)]
+    save = scheduler._save_items
+
+    def fail_first(session, name, items):
+        if name == "bad-source":
+            session.add_all([FoodTrend(source=name, food_name="重复") for _ in range(2)])
+            session.flush()
+        return save(session, name, items)
+
+    with patch.object(scheduler, "ALL_CRAWLERS", [bad, good]), \
+         patch.object(scheduler, "_save_items", side_effect=fail_first):
+        results = scheduler.run_all_crawlers(db)
+
+    assert [result.status for result in results] == ["failed", "success"]
+    assert db.scalars(select(CrawlLog.status).order_by(CrawlLog.id)).all() == ["failed", "success"]
+    assert db.scalars(select(FoodTrend.food_name)).all() == ["鸡蛋羹"]
+    assert "鸡蛋羹" in db.scalar(select(FoodDigest.summary))
+
+
+def test_failure_in_snapshot_does_not_prevent_digest(db, sample_trends):
+    from sqlalchemy import select
+    from app.crawler import scheduler
+    from app.models import FoodDigest
+
+    with patch.object(scheduler, "ALL_CRAWLERS", []), \
+         patch.object(scheduler, "_save_daily_snapshot", side_effect=RuntimeError("failure")):
+        scheduler.run_all_crawlers(db)
+    assert db.scalar(select(FoodDigest.valid_until)) is not None

@@ -1,6 +1,6 @@
 import json
 import logging
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -16,6 +16,7 @@ from app.crawler.xiachufang import XiachufangScraper
 from app.database import SessionLocal
 from app.models import AIDiscoveredFood, CrawlLog, FoodAlias, FoodTrend, FoodTrendSnapshot, Recipe
 from app.schemas import CrawlResult
+from app.services.trending import business_day_bounds, business_day_start, fresh_trend_filters, utc_now
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +54,7 @@ SEED_FOODS: list[FoodTrendItem] = [
 def _save_items(db: Session, source: str, items: list[FoodTrendItem]) -> int:
     """保存爬取结果到数据库，返回保存条数。"""
     count = 0
+    observed_at = utc_now()
     for item in items:
         existing = db.execute(
             select(FoodTrend).where(
@@ -67,6 +69,9 @@ def _save_items(db: Session, source: str, items: list[FoodTrendItem]) -> int:
             existing.category = item.category or existing.category
             existing.image_url = item.image_url or existing.image_url
             existing.updated_at = datetime.now(timezone.utc)
+            existing.observed_at = observed_at
+            existing.trend_type = None
+            existing.trend_context = None
         else:
             db.add(
                 FoodTrend(
@@ -76,11 +81,22 @@ def _save_items(db: Session, source: str, items: list[FoodTrendItem]) -> int:
                     post_count=item.post_count,
                     category=item.category,
                     image_url=item.image_url,
+                    observed_at=observed_at,
                 )
             )
         count += 1
     db.commit()
     return count
+
+
+def _unique_foods(items: list[FoodTrendItem]) -> list[FoodTrendItem]:
+    """同一来源在一批中重复报菜名时，保留热度最高的完整记录。"""
+    by_name: dict[str, FoodTrendItem] = {}
+    for item in items:
+        saved = by_name.get(item.food_name)
+        if saved is None or (item.heat_score, item.post_count) > (saved.heat_score, saved.post_count):
+            by_name[item.food_name] = item
+    return list(by_name.values())
 
 
 def run_all_crawlers(db: Session) -> list[CrawlResult]:
@@ -91,7 +107,7 @@ def run_all_crawlers(db: Session) -> list[CrawlResult]:
     for crawler in ALL_CRAWLERS:
         source = crawler.get_source_name()
         try:
-            items = crawler.crawl()
+            items = _unique_foods(crawler.crawl())
             if source == "baidu_suggest":
                 _save_candidates(db, items)
                 saved = len(items)
@@ -114,6 +130,7 @@ def run_all_crawlers(db: Session) -> list[CrawlResult]:
             )
             logger.info("爬虫 %s 完成: %d 条", source, saved)
         except Exception as e:
+            db.rollback()
             db.add(
                 CrawlLog(
                     source=source,
@@ -163,6 +180,7 @@ def run_all_crawlers(db: Session) -> list[CrawlResult]:
                     )
                 )
     except Exception as e:
+        db.rollback()
         db.add(
             CrawlLog(
                 source="ai_extract",
@@ -186,28 +204,38 @@ def run_all_crawlers(db: Session) -> list[CrawlResult]:
     try:
         _promote_candidates(db)
     except Exception:
+        db.rollback()
         logger.error("候选词晋级失败", exc_info=True)
 
-    # 保存今日热度快照
-    _save_daily_snapshot(db)
+    # A failed snapshot must not poison the session used by the digest.
+    try:
+        _save_daily_snapshot(db)
+    except Exception:
+        db.rollback()
+        logger.exception("保存快照失败，继续生成快报")
 
     # 生成 AI 趋势快报
     try:
         from app.crawler.ai_digest import generate_daily_digest
         generate_daily_digest(db)
     except Exception:
+        db.rollback()
         logger.error("AI 趋势快报生成失败", exc_info=True)
 
     return results
 
 
 def _save_daily_snapshot(db: Session) -> None:
-    """保存当前热度数据为今日快照（同一天同食物同来源只保留最新）。"""
+    """仅记录北京时间当天实际观测到的数据，不把旧热度复制成新快照。"""
     # snapshot_date 是 DateTime 列：必须用 datetime 而非裸 date 做比较，
     # 否则 SQLite 绑定成 '2026-07-17' 与存储值 '...00:00:00.000000' 永不相等，
     # 存在性检查落空导致同日重复插入撞 UNIQUE（与 ai_digest.py 同一模式）
-    today = datetime.combine(date.today(), datetime.min.time())
-    all_trends = db.execute(select(FoodTrend)).scalars().all()
+    now = utc_now()
+    today = business_day_start(now)
+    day_start, _ = business_day_bounds(now)
+    all_trends = db.scalars(select(FoodTrend).where(
+        *fresh_trend_filters(now), FoodTrend.observed_at >= day_start,
+    )).all()
 
     for trend in all_trends:
         existing = db.execute(
@@ -221,6 +249,7 @@ def _save_daily_snapshot(db: Session) -> None:
         if existing:
             existing.heat_score = trend.heat_score
             existing.category = trend.category
+            existing.observed_at = trend.observed_at
         else:
             db.add(FoodTrendSnapshot(
                 snapshot_date=today,
@@ -228,6 +257,7 @@ def _save_daily_snapshot(db: Session) -> None:
                 heat_score=trend.heat_score,
                 source=trend.source,
                 category=trend.category,
+                observed_at=trend.observed_at,
             ))
 
     db.commit()
@@ -243,6 +273,7 @@ def _save_extracted_items(db: Session, items: list[ExtractedFoodItem]) -> int:
     - trend_type/trend_context 写入对应列
     """
     count = 0
+    observed_at = utc_now()
     for item in items:
         if item.canonical_of and item.canonical_of != item.name:
             existing_alias = db.execute(
@@ -267,9 +298,10 @@ def _save_extracted_items(db: Session, items: list[ExtractedFoodItem]) -> int:
         if existing:
             existing.category = item.category or existing.category
             existing.canonical_name = canonical
-            existing.trend_type = item.trend_type or existing.trend_type
-            existing.trend_context = item.trend_context or existing.trend_context
+            existing.trend_type = item.trend_type
+            existing.trend_context = item.trend_context
             existing.updated_at = datetime.now(timezone.utc)
+            existing.observed_at = observed_at
         else:
             db.add(FoodTrend(
                 food_name=item.name,
@@ -280,6 +312,7 @@ def _save_extracted_items(db: Session, items: list[ExtractedFoodItem]) -> int:
                 canonical_name=canonical,
                 trend_type=item.trend_type,
                 trend_context=item.trend_context,
+                observed_at=observed_at,
             ))
         count += 1
 
@@ -329,15 +362,17 @@ def _promote_candidates(db: Session) -> None:
         select(AIDiscoveredFood).where(AIDiscoveredFood.promoted_to_trends.is_(False))
     ).scalars().all()
 
+    now = utc_now()
     for candidate in pending:
-        other_src_max = db.execute(
-            select(FoodTrend.heat_score).where(
+        corroboration = db.execute(
+            select(FoodTrend).where(
+                *fresh_trend_filters(now),
                 FoodTrend.food_name == candidate.food_name,
                 FoodTrend.source != "baidu_suggest",
-            ).order_by(FoodTrend.heat_score.desc()).limit(1)
+            ).order_by(FoodTrend.heat_score.desc(), FoodTrend.observed_at.desc()).limit(1)
         ).scalar_one_or_none()
 
-        if other_src_max is None:
+        if corroboration is None:
             continue
 
         existing_bs = db.execute(
@@ -346,10 +381,11 @@ def _promote_candidates(db: Session) -> None:
                 FoodTrend.source == "baidu_suggest",
             )
         ).scalar_one_or_none()
-        new_score = int(other_src_max * 0.8)
+        new_score = int(corroboration.heat_score * 0.8)
         if existing_bs:
             existing_bs.heat_score = new_score
             existing_bs.updated_at = datetime.now(timezone.utc)
+            existing_bs.observed_at = corroboration.observed_at
         else:
             db.add(FoodTrend(
                 food_name=candidate.food_name,
@@ -358,6 +394,7 @@ def _promote_candidates(db: Session) -> None:
                 post_count=candidate.discovery_count,
                 category=candidate.category,
                 canonical_name=candidate.food_name,
+                observed_at=corroboration.observed_at,
             ))
         candidate.promoted_to_trends = True
 

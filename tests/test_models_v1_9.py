@@ -1,17 +1,7 @@
 import pytest
-from sqlalchemy import create_engine, select
-from sqlalchemy.orm import Session
+from sqlalchemy import select
 
-from app.database import Base
 from app.models import AIDiscoveredFood, FoodAlias, FoodTrend
-
-
-@pytest.fixture
-def db():
-    engine = create_engine("sqlite:///:memory:")
-    Base.metadata.create_all(engine)
-    with Session(engine) as s:
-        yield s
 
 
 def test_food_alias_insert_and_read(db):

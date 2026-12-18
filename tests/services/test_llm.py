@@ -425,3 +425,12 @@ def test_parse_json_object_logs_start_of_unparseable_reply(caplog):
 
     assert "抱歉，我无法按要求输出。" in caplog.text
     assert reply not in caplog.text
+
+
+async def test_single_attempt_cannot_extend_a_shorter_realtime_deadline(monkeypatch):
+    complete = AsyncMock(return_value="ok")
+    monkeypatch.setattr(llm, "_complete", complete)
+    monkeypatch.setattr(llm, "LLM_TIMEOUT_SECONDS", 5)
+    await llm.run_realtime(llm.complete_text, "系统", "菜名", single_attempt_timeout=20)
+    assert complete.await_args.args[1] == 5
+    assert complete.await_args.kwargs == {"single_attempt": True}

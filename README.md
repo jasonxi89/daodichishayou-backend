@@ -2,7 +2,7 @@
 
 微信小程序「到底吃啥哟」的后端服务，提供多源美食热度排行、食材配菜推荐、菜谱搜索和每日趋势快报。
 
-**当前应用版本 / 线上生产版本：v1.15.1**
+当前修复候选 **v1.16.1**。2026 年 12 月 17 日（洛杉矶时间）公网健康接口返回 **v1.16.0**。本分支尚未部署。见[复现、升级和验证记录](docs/trending-1.16.1.md)。
 
 ## 核心能力
 
@@ -11,7 +11,7 @@
 - 根据现有食材生成完整菜谱，或先返回轻量菜名卡片、再按需生成做法步骤。
 - 标准推荐链路（无偏好且不允许额外食材）支持七天缓存、本地完整菜谱优先和 LLM 不可用时的本地降级。
 - 搜索和浏览本地菜谱库；菜谱抓取功能可配置，代码默认关闭。
-- 每轮热度抓取后保存每日快照，并在 LLM 可用时生成每日趋势快报。
+- 只将近 48 小时内的有效观测纳入热榜。按北京时间保存当日快照，并基于有效热榜生成有到期时间的快报。
 - 为美食分类生成俏皮小注并永久缓存；生成失败时以 `null` 静默降级。
 - 通过人工管理端点执行热度导入、爬虫触发、菜谱抓取和食物别名归并。
 
@@ -44,7 +44,7 @@ python3 -m venv .venv
 .venv/bin/python -m uvicorn app.main:app --host 0.0.0.0 --port 8900
 ```
 
-服务无需 LLM 凭据也能启动；此时 AI 提取和趋势快报会跳过，依赖 LLM 且没有缓存或本地降级结果的请求会返回相应错误。
+服务无需 LLM 凭据也能启动。此时会跳过 AI 提取，快报直接使用当前有效的热度数据。必须调用 LLM 且没有缓存或本地结果可用的请求会返回相应错误。
 
 首次连接空数据库时，服务会自动建表、执行幂等迁移并导入 20 条 `manual` 种子数据。默认数据库文件位于仓库的 `data/food_trends.db`。
 
@@ -64,7 +64,7 @@ docker compose down
 .venv/bin/python -m pytest --cov=app --cov-report=term-missing --cov-fail-under=95
 ```
 
-`pytest.ini` 将 `testpaths` 设为 `tests`，并启用 `asyncio_mode=auto`。CI 使用 Python 3.11 执行带覆盖率的命令，覆盖率低于 95% 时停止后续镜像构建。
+测试启动时在临时目录创建独立的 SQLite 库，迁移测试另用空白内存库。`pytest.ini` 将 `testpaths` 设为 `tests`，并启用 `asyncio_mode=auto`。CI 使用 Python 3.11 执行带覆盖率的命令，覆盖率低于 95% 时停止后续镜像构建。
 
 ## LLM 渠道
 
@@ -72,7 +72,7 @@ docker compose down
 
 - **默认配置**：`CLAUDE_MODEL=claude-opus-5-5`，`CLAUDE_EFFORT=low`。本项目每天有几十到上百次后台调用（预生成、爬虫提取、快报），实时接口还要在小程序的超时内返回，所以思考强度默认 `low`；可选 `low` / `medium` / `high` / `xhigh` / `max`，填错时服务启动即报错。
 - **请求形态**：一律流式（`client.beta.messages.stream`），`max_tokens=128000`，带官方拒答兜底（`fallbacks="default"`）。不传 `thinking`、`temperature`、`top_p`，Opus 5.5 不接受这些参数。
-- **时限**：`LLM_TIMEOUT_SECONDS` 是相邻数据之间的读超时；面向小程序的实时接口另外把它当作单次调用的总时限，超时即中止请求并走降级链。后台任务（预生成、爬虫提取、快报、别名归并、步骤补写）没有总时限。
+- **时限**：`LLM_TIMEOUT_SECONDS` 是相邻数据之间的读超时；面向小程序的实时接口另外把它当作单次调用的总时限，超时即中止请求并走降级链。快报选菜只请求一次，额外受展示窗口剩余时间限制。预生成、爬虫提取、别名归并、步骤补写维持原有读超时。
 - **失败处理**：接口报错、限流、连不上、超时、拒答、输出被截断、空回复统一抛 `LLMError`，各调用点沿用原有的降级和错误码。每次调用结束记一行用量日志（模型、结束原因、输入输出 token、耗时）。
 - 切换模型或思考强度只需修改 NAS Compose 环境变量并重新创建容器，不需要改代码。
 - API 凭据只保存在未纳入版本控制的本地环境或 NAS Compose 环境变量中；不要写入源码或文档。
@@ -114,14 +114,14 @@ docker compose down
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
-| GET | `/api/trending` | 热度排行；支持 `limit`、`offset`、`source`、`category`、`aggregate`，默认按规范名聚合 |
+| GET | `/api/trending` | 按近 48 小时的非手工观测排行，支持 `limit`、`offset`、`source`、`category`、`aggregate`，默认按规范名聚合 |
 | GET | `/api/trending/categories` | 返回已有分类名列表 |
 | GET | `/api/trending/categories/annotated` | 返回分类名和小注；缺失小注时批量生成并缓存，失败或无 LLM 凭据时 `note` 为 `null` |
 | GET | `/api/trending/sources` | 返回数据库中已有热度来源列表 |
 | POST | `/api/trending/crawl` | 手动执行全部热度爬虫、快照与趋势快报流程 |
 | POST | `/api/trending/import` | 批量导入或更新热度记录 |
-| GET | `/api/trending/digest` | 获取指定 `date` 的趋势快报；未传日期时返回最新一条，没有数据时返回 `null` |
-| GET | `/api/trending/history/{food_name}` | 获取指定食物最近 `days` 天的热度快照，范围 1–90 天 |
+| GET | `/api/trending/digest` | 默认取北京时间当天未过期的快报，附 `valid_until`。无有效快报时返回 `null`，传 `date` 可查历史 |
+| GET | `/api/trending/history/{food_name}` | 最近 `days` 个北京时间自然日的各来源观测，支持 1 到 90 天。`include_legacy=true` 可包含未核实的旧快照 |
 
 分类小注端点的响应形状为：
 
@@ -172,7 +172,7 @@ docker compose down
 | `baidu_suggest` | 从百度搜索联想词产生候选；只有得到其他来源佐证后才晋级热度主表 |
 | `ai_extract` | 从常规词典未匹配的标题中提取新食物，并缓存标题处理结果 |
 
-下厨房是独立的菜谱数据来源，不属于热度排行来源。
+首次升级会保留旧记录。原有热度的 `updated_at` 也可能来自改名，不能据此推算采集时间。新一轮抓取前热榜和快报可能为空。下厨房只提供菜谱。
 
 ### 默认调度
 
@@ -206,7 +206,7 @@ app/
 │   ├── xiachufang.py
 │   ├── pregen.py
 │   └── scheduler.py
-├── services/                # Claude API 封装（llm.py）、本地菜谱搜索、推荐缓存与降级链
+├── services/                # Claude API 封装、热榜查询、菜谱搜索、缓存与降级
 └── migrations/              # 启动时执行的幂等迁移
 scripts/                     # 菜谱步骤补全脚本
 tests/                       # pytest 测试

@@ -35,6 +35,9 @@ scheduler = BackgroundScheduler()
 async def lifespan(app: FastAPI):
     # Startup
     Base.metadata.create_all(bind=engine)
+    from app.migrations.add_trend_freshness import migrate_trend_freshness
+    # Required for current queries; a failed migration must fail startup.
+    migrate_trend_freshness(engine)
     try:
         from app.migrations.backfill_v1_9_0 import migrate_v1_9_0
         migrate_v1_9_0(engine)
