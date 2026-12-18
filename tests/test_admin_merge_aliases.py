@@ -26,16 +26,16 @@ def client():
         s.commit()
 
 
-def test_merge_aliases_endpoint_returns_200(client):
+def test_merge_aliases_endpoint_returns_200(owner_client):
     with patch("app.services.llm.complete_text") as mock_complete, \
          patch("app.routers.admin.ANTHROPIC_API_KEY", "fake-key"):
         mock_complete.return_value = '{"groups":[]}'
 
-        resp = client.post("/api/admin/merge-aliases")
+        resp = owner_client.post("/api/admin/merge-aliases")
         assert resp.status_code == 200
 
 
-def test_merge_aliases_writes_alias_and_updates_canonical(client):
+def test_merge_aliases_writes_alias_and_updates_canonical(owner_client):
     with Session(app_engine) as s:
         s.add(FoodTrend(food_name="川式火锅", source="toutiao", heat_score=90, post_count=0, canonical_name="川式火锅"))
         s.add(FoodTrend(food_name="重庆火锅", source="dailyhot", heat_score=88, post_count=0, canonical_name="重庆火锅"))
@@ -47,7 +47,7 @@ def test_merge_aliases_writes_alias_and_updates_canonical(client):
          patch("app.routers.admin.ANTHROPIC_API_KEY", "fake-key"):
         mock_complete.return_value = ai_response
 
-        resp = client.post("/api/admin/merge-aliases")
+        resp = owner_client.post("/api/admin/merge-aliases")
         data = resp.json()
 
     assert data["status"] == "ok"
@@ -67,7 +67,7 @@ def test_merge_aliases_writes_alias_and_updates_canonical(client):
                 assert t.canonical_name == "火锅"
 
 
-def test_merge_aliases_no_api_key_returns_error(client):
+def test_merge_aliases_no_api_key_returns_error(owner_client):
     with patch("app.routers.admin.ANTHROPIC_API_KEY", ""):
-        resp = client.post("/api/admin/merge-aliases")
+        resp = owner_client.post("/api/admin/merge-aliases")
         assert resp.status_code == 503

@@ -10,6 +10,8 @@ from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.orm import Session
 
+from app.kitchen.matching import managed_names
+from app.kitchen.quality import normalize
 from app.models import RecommendCache
 from app.schemas import IngredientRecommendResponse
 
@@ -63,7 +65,12 @@ def get_cached_recommendation(
         return None
 
     try:
-        return IngredientRecommendResponse.model_validate_json(cached.payload)
+        result = IngredientRecommendResponse.model_validate_json(cached.payload)
+        protected = managed_names(db)
+        # A partially invalidated cache is a miss. The caller can rebuild all slots.
+        if any(normalize(dish.name) in protected for dish in result.dishes):
+            return None
+        return result
     except ValueError:
         logger.warning("Ignoring invalid recommend cache payload: %s", cache_key)
         return None

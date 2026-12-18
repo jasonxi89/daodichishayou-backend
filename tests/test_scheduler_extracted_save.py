@@ -1,19 +1,8 @@
-import pytest
-from sqlalchemy import create_engine, select
-from sqlalchemy.orm import Session
+from sqlalchemy import select
 
 from app.crawler.ai_extractor import ExtractedFoodItem
 from app.crawler.scheduler import _save_extracted_items
-from app.database import Base
 from app.models import FoodAlias, FoodTrend
-
-
-@pytest.fixture
-def db():
-    engine = create_engine("sqlite:///:memory:")
-    Base.metadata.create_all(engine)
-    with Session(engine) as s:
-        yield s
 
 
 def test_save_extracted_writes_trend_fields(db):

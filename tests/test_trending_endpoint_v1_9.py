@@ -117,7 +117,7 @@ def test_trending_total_reflects_canonical_count_when_aggregate(client):
     assert data["total"] == 2
 
 
-def test_digest_fallback_to_latest_when_no_date_param(client):
+def test_digest_does_not_fallback_to_old_archive_when_no_date_param(client):
     with Session(test_engine) as s:
         s.add(FoodDigest(
             digest_date=datetime(2026, 4, 23, 0, 0),
@@ -136,8 +136,7 @@ def test_digest_fallback_to_latest_when_no_date_param(client):
     resp = client.get("/api/trending/digest")
     assert resp.status_code == 200
     data = resp.json()
-    assert data is not None
-    assert data["summary"] == "今日快报"
+    assert data is None
 
 
 def test_digest_exact_date_still_works(client):

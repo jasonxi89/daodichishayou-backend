@@ -1,6 +1,3 @@
-import pytest
-
-
 def test_get_trending_empty(client):
     resp = client.get("/api/trending")
     assert resp.status_code == 200
@@ -14,8 +11,8 @@ def test_get_trending_returns_items(client, sample_trends):
     resp = client.get("/api/trending?aggregate=false")
     assert resp.status_code == 200
     data = resp.json()
-    assert data["total"] == 5
-    assert len(data["items"]) == 5
+    assert data["total"] == 4
+    assert len(data["items"]) == 4
 
 
 def test_get_trending_sorted_by_heat_score(client, sample_trends):
@@ -26,19 +23,19 @@ def test_get_trending_sorted_by_heat_score(client, sample_trends):
 
 
 def test_get_trending_limit(client, sample_trends):
-    # aggregate=false: 5 raw rows; limit=2 returns 2 items, total=5
+    # manual seed excluded: 4 observed rows; pagination keeps the filtered total
     resp = client.get("/api/trending?limit=2&aggregate=false")
     assert resp.status_code == 200
     data = resp.json()
     assert len(data["items"]) == 2
-    assert data["total"] == 5
+    assert data["total"] == 4
 
 
 def test_get_trending_offset(client, sample_trends):
-    # aggregate=false: 5 raw rows; offset=3 returns last 2
+    # manual seed excluded: 4 observed rows; offset=3 returns the last row
     resp = client.get("/api/trending?offset=3&aggregate=false")
     data = resp.json()
-    assert len(data["items"]) == 2
+    assert len(data["items"]) == 1
 
 
 def test_get_trending_filter_source(client, sample_trends):
@@ -110,9 +107,9 @@ def test_get_sources(client, sample_trends):
     assert "manual" in sources
 
 
-def test_import_creates_new(client):
+def test_import_creates_new(owner_client):
     payload = [{"food_name": "新菜品", "source": "test", "heat_score": 50, "post_count": 1000, "category": "测试"}]
-    resp = client.post("/api/trending/import", json=payload)
+    resp = owner_client.post("/api/trending/import", json=payload)
     assert resp.status_code == 200
     data = resp.json()
     assert len(data) == 1
@@ -120,37 +117,37 @@ def test_import_creates_new(client):
     assert data[0]["id"] is not None
 
 
-def test_import_upsert_existing(client):
+def test_import_upsert_existing(owner_client):
     # First insert
     payload = [{"food_name": "火锅", "source": "toutiao", "heat_score": 80}]
-    resp1 = client.post("/api/trending/import", json=payload)
+    resp1 = owner_client.post("/api/trending/import", json=payload)
     id1 = resp1.json()[0]["id"]
 
     # Upsert with higher score
     payload2 = [{"food_name": "火锅", "source": "toutiao", "heat_score": 99}]
-    resp2 = client.post("/api/trending/import", json=payload2)
+    resp2 = owner_client.post("/api/trending/import", json=payload2)
     assert resp2.status_code == 200
     data = resp2.json()
     assert data[0]["id"] == id1
     assert data[0]["heat_score"] == 99
 
 
-def test_import_mixed_insert_and_update(client):
+def test_import_mixed_insert_and_update(owner_client):
     # Pre-insert one
-    client.post("/api/trending/import", json=[{"food_name": "火锅", "source": "toutiao", "heat_score": 80}])
+    owner_client.post("/api/trending/import", json=[{"food_name": "火锅", "source": "toutiao", "heat_score": 80}])
     # Now batch with one existing + one new
     payload = [
         {"food_name": "火锅", "source": "toutiao", "heat_score": 95},
         {"food_name": "奶茶", "source": "toutiao", "heat_score": 87},
     ]
-    resp = client.post("/api/trending/import", json=payload)
+    resp = owner_client.post("/api/trending/import", json=payload)
     assert resp.status_code == 200
     assert len(resp.json()) == 2
 
 
-def test_import_preserves_category(client):
+def test_import_preserves_category(owner_client):
     payload = [{"food_name": "蛋糕", "source": "manual", "heat_score": 70, "category": "甜品"}]
-    resp = client.post("/api/trending/import", json=payload)
+    resp = owner_client.post("/api/trending/import", json=payload)
     assert resp.json()[0]["category"] == "甜品"
 
 
@@ -175,10 +172,12 @@ def test_get_digest_empty(client):
 
 def test_get_digest_returns_today(client, db):
     import json
-    from datetime import date, datetime
     from app.models import FoodDigest
+    from app.services.trending import business_day_bounds, business_day_start, utc_now
+    now = utc_now()
     db.add(FoodDigest(
-        digest_date=datetime.combine(date.today(), datetime.min.time()),
+        digest_date=business_day_start(now),
+        valid_until=business_day_bounds(now)[1],
         summary="今日火锅最火",
         top_foods=json.dumps(["火锅", "奶茶"]),
         recommendation="来份火锅",
@@ -229,44 +228,43 @@ def test_get_history_empty(client):
     assert data["history"] == []
 
 
-def test_get_history_returns_snapshots(client, db):
-    from datetime import date
+def test_history_uses_china_calendar_days_and_returns_all_sources(client, db, monkeypatch):
+    from datetime import datetime, timedelta, timezone
     from app.models import FoodTrendSnapshot
-    for i, d in enumerate([date(2026, 4, 1), date(2026, 4, 2), date(2026, 4, 3)]):
-        db.add(FoodTrendSnapshot(
-            snapshot_date=d,
-            food_name="火锅",
-            heat_score=80 + i * 5,
-            source="toutiao",
-            category="正餐",
-        ))
+
+    # 16:01 UTC is the first minute of the next business day.
+    now = datetime(2026, 12, 17, 16, 1, tzinfo=timezone.utc)
+    today = datetime(2026, 12, 18)
+    monkeypatch.setattr("app.routers.trending.utc_now", lambda: now)
+    for days_ago in (-1, 0, 1, 2, 3, 20):
+        for source, heat in (("toutiao", 80), ("dailyhot", 95), ("manual", 100)):
+            db.add(FoodTrendSnapshot(
+                snapshot_date=today - timedelta(days=days_ago),
+                observed_at=now - timedelta(days=days_ago),
+                food_name="奶茶", heat_score=heat, source=source,
+            ))
     db.commit()
 
-    resp = client.get("/api/trending/history/火锅?days=7")
-    assert resp.status_code == 200
-    data = resp.json()
-    assert data["food_name"] == "火锅"
-    assert len(data["history"]) == 3
-    # Should be sorted desc
-    scores = [h["heat_score"] for h in data["history"]]
-    assert scores == [90, 85, 80]
+    history = client.get("/api/trending/history/奶茶?days=3").json()["history"]
+    assert [row["snapshot_date"][:10] for row in history] == [
+        f"2026-12-{day}" for day in (18, 18, 17, 17, 16, 16)
+    ]
+    assert [row["source"] for row in history] == ["dailyhot", "toutiao"] * 3
+    assert len(client.get("/api/trending/history/奶茶?days=1").json()["history"]) == 2
 
 
-def test_get_history_respects_days_limit(client, db):
-    from datetime import date
+def test_history_can_read_unverified_snapshots_only_on_request(client, db):
+    from app.services.trending import business_day_start, utc_now
     from app.models import FoodTrendSnapshot
-    for i in range(10):
-        db.add(FoodTrendSnapshot(
-            snapshot_date=date(2026, 3, 20 + i),
-            food_name="奶茶",
-            heat_score=70 + i,
-            source="baidu_suggest",
-        ))
-    db.commit()
 
-    resp = client.get("/api/trending/history/奶茶?days=3")
-    data = resp.json()
-    assert len(data["history"]) == 3
+    db.add(FoodTrendSnapshot(
+        snapshot_date=business_day_start(utc_now()), food_name="火锅", source="toutiao",
+        heat_score=100,
+    ))
+    db.commit()
+    assert client.get("/api/trending/history/火锅").json()["history"] == []
+    data = client.get("/api/trending/history/火锅?include_legacy=true").json()
+    assert data["history"][0]["observed_at"] is None
 
 
 def test_get_history_nonexistent_food(client):

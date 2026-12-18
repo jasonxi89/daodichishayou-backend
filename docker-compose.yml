@@ -17,6 +17,11 @@ services:
       - CLAUDE_MODEL=${CLAUDE_MODEL:-claude-opus-5-5}
       - CLAUDE_EFFORT=${CLAUDE_EFFORT:-low}
       - DAILYHOT_API_URL=http://dailyhot-api:6688
+      - KITCHEN_ADMIN_TOKEN=${KITCHEN_ADMIN_TOKEN:-}
+      - KITCHEN_AI_DAILY_LIMIT=${KITCHEN_AI_DAILY_LIMIT:-0}
+      - KITCHEN_DAILY_DRAFTS=${KITCHEN_DAILY_DRAFTS:-0}
+      - KITCHEN_PHOTO_DAILY_LIMIT=${KITCHEN_PHOTO_DAILY_LIMIT:-0}
+      - KITCHEN_PHOTOS=${KITCHEN_PHOTOS:-0}
     depends_on:
       - dailyhot-api
     restart: unless-stopped

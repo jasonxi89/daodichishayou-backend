@@ -1,9 +1,6 @@
 import json
 from unittest.mock import patch
 
-import pytest
-from sqlalchemy import create_engine
-from sqlalchemy.orm import Session
 
 from app.crawler.ai_extractor import (
     ExtractedFoodItem,
@@ -11,16 +8,7 @@ from app.crawler.ai_extractor import (
     _parse_response,
     extract_foods_from_titles,
 )
-from app.database import Base
 from app.models import AITitleCache
-
-
-@pytest.fixture
-def db():
-    engine = create_engine("sqlite:///:memory:")
-    Base.metadata.create_all(engine)
-    with Session(engine) as s:
-        yield s
 
 
 def test_parse_response_returns_canonical_and_trend():

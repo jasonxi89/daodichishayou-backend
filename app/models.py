@@ -25,6 +25,10 @@ class FoodTrend(Base):
     )
     trend_type: Mapped[str | None] = mapped_column(String(20), nullable=True)
     trend_context: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    # Only ingestion renews this value; alias/metadata edits only change updated_at.
+    observed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=True
+    )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, onupdate=_utcnow
     )
@@ -59,6 +63,8 @@ class AIDiscoveredFood(Base):
     category: Mapped[str | None] = mapped_column(String(50), nullable=True)
     source_title: Mapped[str | None] = mapped_column(String(500), nullable=True)
     discovery_count: Mapped[int] = mapped_column(Integer, default=1)
+    # Only actual Baidu results set this field. AI discoveries use the same table.
+    baidu_observed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     promoted_to_trends: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow
@@ -78,6 +84,11 @@ class Recipe(Base):
     ingredients_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     ingredients_text: Mapped[str | None] = mapped_column(Text, nullable=True)
     steps_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Drafts live only in the journal. This row is the last public projection.
+    catalog_state: Mapped[str] = mapped_column(String(16), default="standard", server_default="standard")
+    revision: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    draft_revision: Mapped[int | None] = mapped_column(Integer)
+    details_json: Mapped[str | None] = mapped_column(Text)
     # 步骤数据来源：'scraped'=真实抓取 / 'llm'=AI 补写 / NULL=无步骤。
     # 优先级 scraped > llm，补爬可覆盖 llm，反向禁止（见 steps_backfill）
     steps_source: Mapped[str | None] = mapped_column(String(20), nullable=True)
@@ -100,6 +111,8 @@ class FoodDigest(Base):
     summary: Mapped[str] = mapped_column(Text)
     top_foods: Mapped[str] = mapped_column(Text)  # JSON array
     recommendation: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # NULL marks legacy free-form digests; they remain accessible as archives.
+    valid_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow
     )
@@ -118,6 +131,8 @@ class FoodTrendSnapshot(Base):
     heat_score: Mapped[int] = mapped_column(Integer, default=0)
     source: Mapped[str] = mapped_column(String(50))
     category: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    # NULL for historical snapshots whose underlying observation was not recorded.
+    observed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow
     )
@@ -190,3 +205,37 @@ class FoodAlias(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow
     )
+
+
+class RecipeRevision(Base):
+    __tablename__ = "recipe_revisions"
+    recipe_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    revision: Mapped[int] = mapped_column(Integer, primary_key=True)
+    action: Mapped[str] = mapped_column(String(24))
+    payload: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+
+class RecipeAlias(Base):
+    __tablename__ = "recipe_aliases"
+    name: Mapped[str] = mapped_column(String(100), primary_key=True)
+    recipe_id: Mapped[int] = mapped_column(Integer, index=True)
+
+
+class RecipeDaily(Base):
+    __tablename__ = "recipe_daily"
+    day: Mapped[str] = mapped_column(String(10), primary_key=True)
+    name: Mapped[str] = mapped_column(String(200), primary_key=True)
+    recipe_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    kind: Mapped[str] = mapped_column(String(24), primary_key=True)
+    count: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class MealRoom(Base):
+    __tablename__ = "meal_rooms"
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    owner_hash: Mapped[str] = mapped_column(String(64))
+    kind: Mapped[str] = mapped_column(String(12))
+    payload: Mapped[str] = mapped_column(Text)
+    revision: Mapped[int] = mapped_column(Integer, default=0)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)

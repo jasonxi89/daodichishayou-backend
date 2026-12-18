@@ -23,6 +23,7 @@ from app.schemas import (
     IngredientRecommendResponse,
     RecommendedDish,
 )
+from app.kitchen.matching import match_pantry, safe_suggestions
 from app.services import llm
 from app.services.recipe_search import search_local_recipes as _search_local_recipes
 from app.services.recommend_fallback import get_fallback_recommendation
@@ -132,7 +133,7 @@ def generate_dishes_via_llm(
     if not isinstance(data.get("dishes"), list):
         raise ValueError("LLM response must contain a dishes list")
     dishes = [
-        RecommendedDish.model_validate(item)
+        RecommendedDish.from_model_output(item)
         for item in data["dishes"][:count]
     ]
     if not dishes:
@@ -157,6 +158,10 @@ async def recommend_by_ingredients(
         and not req.preferences
         and not req.exclude_dishes
     )
+    if not req.preferences:
+        matched = match_pantry(db, req.ingredients, count, req.exclude_dishes, allow_extra=req.allow_extra)
+        if matched:
+            return matched
     cache_key = make_cache_key(req.ingredients, count)
     if is_cache_eligible:
         cached_response = _get_cached_recommendation(db, cache_key, now)
@@ -259,6 +264,10 @@ async def recommend_by_ingredients(
                 detail="AI service temporarily unavailable",
             ) from error
 
+    ai_dishes=safe_suggestions(db,ai_dishes,req)
+    if not ai_dishes and not local_dishes:
+        raise HTTPException(422,"没有符合条件且可用的做法，请更换食材")
+    db.rollback()
     response = IngredientRecommendResponse(
         dishes=local_dishes + ai_dishes,
         input_ingredients=req.ingredients,

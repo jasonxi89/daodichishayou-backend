@@ -1,19 +1,8 @@
-import pytest
-from sqlalchemy import create_engine, select
-from sqlalchemy.orm import Session
+from sqlalchemy import select
 
 from app.crawler.base import FoodTrendItem
 from app.crawler.scheduler import _save_candidates, _promote_candidates
-from app.database import Base
 from app.models import AIDiscoveredFood, FoodTrend
-
-
-@pytest.fixture
-def db():
-    engine = create_engine("sqlite:///:memory:")
-    Base.metadata.create_all(engine)
-    with Session(engine) as s:
-        yield s
 
 
 def test_save_candidates_writes_to_discovered_foods_not_trends(db):
@@ -51,9 +40,8 @@ def test_promote_candidates_only_promotes_when_other_sources_have_it(db):
         heat_score=90, post_count=1000,
         canonical_name="火锅",
     ))
-    db.add(AIDiscoveredFood(food_name="火锅", category="火锅"))
-    db.add(AIDiscoveredFood(food_name="奶茶", category="饮品"))
     db.commit()
+    _save_candidates(db, [FoodTrendItem("火锅", category="火锅"), FoodTrendItem("奶茶", category="饮品")])
 
     _promote_candidates(db)
 

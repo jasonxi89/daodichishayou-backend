@@ -1,5 +1,5 @@
 # HANDOFF — 到底吃啥哟 · 后端
-> 跨 agent/IDE 接手文档 | 最后更新: 2026-11-16 | 改动项目后请同步更新此文档
+> 跨 agent/IDE 接手文档 | 最后更新: 2026-12-18 | 改动项目后请同步更新此文档
 
 ## 项目定位
 微信小程序「到底吃啥哟」的后端服务：一个 FastAPI + SQLite 的**美食热度 API**，帮用户解决"今天吃什么"。
@@ -7,6 +7,29 @@
 前端为独立仓库（Taro + React + TS），本仓库只负责后端。
 
 ## 当前状态
+
+2026-12-18 候选 **v1.17.0** 在 `feat/recipe-library-v1.17.0`，基于 v1.16.1 的 `1f81409`。公网健康接口仍返回 1.16.0，本次未部署 NAS。请先读[菜谱管理、接口与升级说明](docs/kitchen-1.17.0.md)。
+
+- `app/kitchen` 实现质量规则、版本发布、匹配、按日统计和可选模型补全。`app/routers/kitchen.py` 提供管理页与菜谱 API，`app/routers/rooms.py` 管理限时邀请。前端 v1.13.0 配套。两端的 `starter.json` 保持一致。
+- `app/owner.py` 验证管理密钥。手动导入、爬取、合并别名、管理菜谱需要环境中的 `KITCHEN_ADMIN_TOKEN`。默认关闭新增模型功能，旧推荐和预生成策略不变。
+- Python 3.11 和 3.13 各通过 531 项测试，覆盖率 96.18%。本地升级演练保留 745 条原记录，新增 150 条内置参考配方，连续两次启动均为 895 条。未使用正式数据库，未做真实模型或容器部署验证。
+- 旧的 `scripts/backfill_steps_via_llm.py` 只会新增待核对草稿。后续说明中直接写回 AI 步骤的描述属于旧版本。不要把自动检查等同于试做。
+
+### PR #2 审阅修订
+
+- `app/kitchen/catalog.py` 统一处理已发布的菜名、别名和撤回状态。`app/crawler/steps_backfill.py` 用领取任务时的版本保护人工发布和草稿。百度时间只记录本来源的实际观测，迁移不会推断旧时间。
+- 新增 Pillow 依赖，更新镜像时重装 `requirements.txt`。家庭点菜支持首单凭证和确认版本。额度、旧数据、升级顺序和接口细节见[配置说明](docs/kitchen-1.17.0.md)。
+
+## v1.16.1 记录
+
+2026-12-17 的修复分支候选为 **v1.16.1**，未合入主分支或部署。公网健康接口返回 v1.16.0，实际容器镜像未核对。旧分支的热榜时效修复已移植到 v1.16.0，保留现有 Anthropic SDK、模型和预生成策略。现场数据、兼容性和升级步骤见[热榜与快报修复记录](docs/trending-1.16.1.md)。
+
+- 升级前备份 SQLite 数据卷，保留挂载。迁移保留旧记录，不推测采集时间。等待成功采集后核对近 48 小时的热榜和当天快报。
+- `app/services/trending.py` 集中定义日期、观测窗口、聚合和分页。修改别名不应更新 `observed_at`。当天有真实观测的菜才能写入当天快照。
+- 回归测试使用独立临时库运行启动迁移，并回收测试数据库连接。真实 SDK 测试使用本地模拟传输。
+
+## v1.16.0 上线记录
+
 - **生产版本**: v1.16.0（全部 LLM 调用走 **Claude API**：官方 `anthropic` SDK，`claude-opus-5-5`，思考强度 `low`），已合并 main
 - **v1.16.0 部署 SHA**: `21a9b1b`（2026-11-16 部署）。NAS compose 的 env 是 `ANTHROPIC_API_KEY` / `CLAUDE_MODEL=claude-opus-5-5` / `CLAUDE_EFFORT=low`，文件里有 Claude key，权限 600 root。回滚到 DeepSeek 版用同目录备份 `daodichishayou-backend.yaml.bak.pre-claude`（= v1.15.3 `c777c4d` + `OPENROUTER_*`，镜像和 env 要一起换；更早的 `.bak.pre-flash` = v1.15.1 `ba2a1e5...` + `deepseek-v4-pro`）
 - **上线实测（2026-11-16，low 档）**: `/api/recommend/quick` 带偏好 6.8 秒（313 输入 / 604 输出 token，约 0.013 美元；切换前 DeepSeek 9.4 秒）；步骤流首帧 0.6 秒、总 7.0 秒（切换前首帧 3.6 秒）；容器内跑一条预生成 15.9 秒（611 / 1578 token，约 0.034 美元），缓存表 `model` 字段已是 `claude-opus-5-5`。事件循环和线程那条路（每次同步补全在工作线程里 `asyncio.run`）在 Linux 容器里实测正常
@@ -25,7 +48,7 @@
 - **LLM 封装（v1.16.0 起）**: 全部调用收在 `app/services/llm.py`，调用点只拼提示词、解析业务字段。对外四样：`complete_text(系统提示词, 用户提示词, model=None)` 同步补全；`run_realtime(函数, ...)` 给实时接口用，在线程里跑并加总时限；`stream_text(...)` 异步流式（NDJSON 步骤流）；`parse_json_object(回复)` 从回复里取 JSON（截取第一个 `{` 到最后一个 `}`，围栏和前后说明都不碍事）。失败统一抛 `LLMError`（接口报错 / 限流 / 连不上 / 超时 / 拒答 / 截断 / 空回复），调用点原有的降级链和 502/503 不变
 - **请求形态**: `client.beta.messages.stream(model, max_tokens=128000, system, messages, output_config={"effort": CLAUDE_EFFORT}, betas=["server-side-fallback-2026-07-01"], fallbacks="default")`；拒答兜底参数只对 `llm.MODELS_WITH_SERVER_SIDE_FALLBACK` 里的模型发送（Fable 5.1/5.2、Opus 5/5.5、Sonnet 5.5；Haiku 5.5 没有服务端兜底，`CLAUDE_FAST_MODEL` 填它时自动不带）。**不要加** `thinking`、`temperature`、`top_p`、prefill、强制 `tool_choice`，Opus 5.5 会 400；继续用“提示词要求纯 JSON + 宽松解析”，没有上结构化输出
 - **思考强度为什么是 low（用户 2026-11-16 决定）**: 近 10 天没有真实用户请求，751 次调用全是后台任务（凌晨预生成每天 56–120 次 + 每天 4 轮爬虫）。主会话用预生成提示词实测：`max` 档 125 秒、0.29 美元一次；`low` 档 3.4 秒出第一个字、17.8 秒写完、1822 个输出 token、约 0.04 美元。用户选了「切 Claude，low 档，预生成数量不变」，估算每天 3–5 美元。**改档 = 改 NAS compose 的 `CLAUDE_EFFORT` 后 recreate**（只能填 low/medium/high/xhigh/max，填错容器起不来）；想省钱可以调小 `PREGEN_DAILY_BUDGET`。调高档位前先看日志里 `claude done ... seconds=` 的耗时：实时接口单次调用的总时限是 60 秒（小程序端自己的超时是 8–120 秒），`max` 档实测 125 秒，会让实时接口每次都超时走兜底，而后台任务不受影响
-- **时限**: `LLM_TIMEOUT_SECONDS`（默认 60）有两个用途。①所有调用的读超时（相邻数据之间）。②实时接口单次调用的总时限：`/api/recommend`、`/api/recommend/quick`、`/api/recommend/steps`（含流式）、`/api/foods-by-category`、`/api/bulk-foods-by-category`、`/api/trending/categories/annotated` 经 `llm.run_realtime`（流式那条经 `stream_text(deadline_seconds=...)`）调用，超过就取消请求并走降级。后台任务（预生成、爬虫提取、快报、别名归并、步骤补写）不设总时限。对应测试 `tests/test_llm_deadline_policy.py`
+- **时限**: `LLM_TIMEOUT_SECONDS`（默认 60）有两个用途。①所有调用的读超时（相邻数据之间）。②实时接口单次调用的总时限：`/api/recommend`、`/api/recommend/quick`、`/api/recommend/steps`（含流式）、`/api/foods-by-category`、`/api/bulk-foods-by-category`、`/api/trending/categories/annotated` 经 `llm.run_realtime`（流式那条经 `stream_text(deadline_seconds=...)`）调用，超过就取消请求并走降级。v1.16.1 起快报选菜按剩余有效期限制单次请求。预生成、爬虫提取、别名归并和步骤补写不设总时限。对应测试 `tests/test_llm_deadline_policy.py`
 - **回滚到 DeepSeek**: 镜像改回 v1.15.3 的 SHA `c777c4d59b3ea705c067b0c4eec32fb46ae0415d`，compose 恢复部署 v1.16.0 前的备份（`OPENROUTER_*` 三项）。v1.16.0 没有改表结构，数据不用动
 - **目录**:
   ```
@@ -57,7 +80,7 @@ uvicorn app.main:app --port 8900                # 访问 http://localhost:8900/d
 docker compose up --build
 ```
 **部署流程概要**（详见 memory `nas_deployment.md` 六步）：
-1. `git push` → GitHub Actions 自动构建镜像推 Docker Hub（`jasonxi89/daodichishayou-backend:<SHA>`，NAS 不会自动拉）
+1. 推送至 `main` 后，GitHub Actions 通过测试才会构建镜像并推送到 Docker Hub（`jasonxi89/daodichishayou-backend:<SHA>`，NAS 不会自动拉）
 2. `git rev-parse HEAD` 取 SHA → SFTP 写新 compose 到 NAS `/tmp` → `sudo cp` 到 compose_config 目录
 3. `docker compose -p compose_config -f <本项目yaml> -f <zuitian yaml> pull` → `up -d --force-recreate`
 4. `docker image prune -f` 清旧镜像 → `GET /api/health` 验证版本号

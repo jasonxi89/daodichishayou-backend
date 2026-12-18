@@ -1,7 +1,16 @@
 import os
+import secrets
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+# TestClient runs startup migrations before the request dependency override.
+# Keep even the lifespan's database separate from the developer's data volume.
+_test_data = TemporaryDirectory(prefix="ddcsy-tests-")
+os.environ["DATABASE_URL"] = f"sqlite:///{Path(_test_data.name) / 'food_trends.db'}"
 
 # 测试不依赖本机环境：配置在导入 app 时读取，所以先清掉 Claude 相关环境变量
-for _name in ("ANTHROPIC_API_KEY", "CLAUDE_MODEL", "CLAUDE_FAST_MODEL", "CLAUDE_EFFORT"):
+for _name in ("ANTHROPIC_API_KEY", "CLAUDE_MODEL", "CLAUDE_FAST_MODEL", "CLAUDE_EFFORT",
+              "KITCHEN_ADMIN_TOKEN", "KITCHEN_AI_DAILY_LIMIT", "KITCHEN_DAILY_DRAFTS", "KITCHEN_PHOTOS"):
     os.environ.pop(_name, None)
 
 import pytest  # noqa: E402
@@ -11,6 +20,7 @@ from sqlalchemy.orm import sessionmaker  # noqa: E402
 from sqlalchemy.pool import StaticPool  # noqa: E402
 
 from app.database import Base, get_db  # noqa: E402
+from app.database import engine as lifespan_engine  # noqa: E402
 from app.main import app  # noqa: E402
 
 SQLALCHEMY_DATABASE_URL = "sqlite://"  # in-memory
@@ -22,6 +32,23 @@ engine = create_engine(
     poolclass=StaticPool,
 )
 TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def close_test_engines():
+    yield
+    engine.dispose()
+    lifespan_engine.dispose()
+    _test_data.cleanup()
+
+
+@pytest.fixture
+def migration_engine():
+    blank = create_engine("sqlite:///:memory:")
+    try:
+        yield blank
+    finally:
+        blank.dispose()
 
 
 @pytest.fixture(autouse=True)
@@ -66,6 +93,14 @@ def client(db):
     with TestClient(app, raise_server_exceptions=False) as c:
         yield c
     app.dependency_overrides.clear()
+
+
+@pytest.fixture
+def owner_client(client, monkeypatch):
+    token = secrets.token_urlsafe(32)
+    monkeypatch.setenv("KITCHEN_ADMIN_TOKEN", token)
+    client.headers["Authorization"] = "Bearer " + token
+    return client
 
 
 @pytest.fixture

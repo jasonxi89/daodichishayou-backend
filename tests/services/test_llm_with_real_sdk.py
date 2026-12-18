@@ -89,6 +89,7 @@ class FakeApi:
 
     def __init__(self):
         self.status_code = 200
+        self.max_retries = 0
         self.body: bytes | StalledBody = build_stream_body(["正文"])
         self.requests: list[httpx2.Request] = []
 
@@ -108,10 +109,9 @@ class FakeApi:
         )
 
     def create_client(self) -> anthropic.AsyncAnthropic:
-        # max_retries=0：报错用例不需要 SDK 的退避重试，那会真的等待
         return anthropic.AsyncAnthropic(
             api_key="sk-ant-test",
-            max_retries=0,
+            max_retries=self.max_retries,
             http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(self.handle)),
         )
 
@@ -303,12 +303,12 @@ def test_steps_stream_endpoint_reaches_claude_through_real_sdk(
 
 
 def test_sync_endpoint_reaches_claude_from_worker_thread(
-    api, client, sample_trends, monkeypatch
+    api, owner_client, sample_trends, monkeypatch
 ):
     monkeypatch.setattr("app.routers.admin.ANTHROPIC_API_KEY", "test-key")
     api.body = build_stream_body([json.dumps({"groups": []})])
 
-    response = client.post("/api/admin/merge-aliases")
+    response = owner_client.post("/api/admin/merge-aliases")
 
     assert response.status_code == 200
     assert len(api.requests) == 1
@@ -322,3 +322,30 @@ def test_background_job_reaches_claude_through_real_sdk(api, db):
 
     assert run_pregeneration(db, budget=1) == 1
     assert len(api.requests) == 1
+
+
+def test_short_lived_selection_disables_implicit_retries(api):
+    api.max_retries = 2
+    api.respond_with_error(429, "rate_limit_error")
+    with pytest.raises(llm.LLMError):
+        llm.complete_text("系统", "食材", single_attempt_timeout=5)
+    assert len(api.requests) == 1
+
+def test_digest_uses_the_real_sdk_and_keeps_facts_on_rate_limit(api, db, sample_trends, monkeypatch):
+    from datetime import datetime, timezone
+    from app.crawler.ai_digest import generate_daily_digest
+
+    monkeypatch.setattr("app.crawler.ai_digest.ANTHROPIC_API_KEY", "test-key")
+    # Keep the fixture away from midnight and inside the observation window.
+    now = datetime(2026, 12, 17, 23, tzinfo=timezone.utc)
+    monkeypatch.setattr("app.crawler.ai_digest.utc_now", lambda: now)
+    for item in sample_trends:
+        item.observed_at = now
+    db.commit()
+    api.max_retries = 2
+    api.respond_with_error(429, "rate_limit_error")
+    digest = generate_daily_digest(db)
+    assert len(api.requests) == 1
+    assert "火锅（90）" in digest.summary
+    assert "寿司" not in digest.summary
+    assert digest.valid_until is not None

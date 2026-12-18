@@ -5,6 +5,8 @@ from collections.abc import Iterable
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
+from app.kitchen.matching import managed_names, match_pantry
+from app.kitchen.quality import PUBLIC, normalize
 from app.models import Recipe, RecommendCache
 from app.schemas import IngredientRecommendResponse, RecommendedDish
 from app.services.recipe_search import collect_valid_recipes
@@ -20,12 +22,12 @@ def _unique_dishes(
     count: int,
 ) -> list[RecommendedDish]:
     selected: list[RecommendedDish] = []
-    seen = set(exclude_dishes)
+    seen = {normalize(n) for n in exclude_dishes}
     for dish in dishes:
-        if not dish.name or dish.name in seen:
+        if not dish.name or normalize(dish.name) in seen:
             continue
         selected.append(dish)
-        seen.add(dish.name)
+        seen.add(normalize(dish.name))
         if len(selected) >= count:
             break
     return selected
@@ -73,6 +75,8 @@ def _local_fallback_dishes(
 
     stmt = select(Recipe).where(
         or_(*conditions),
+        Recipe.catalog_state.in_(PUBLIC),
+        Recipe.details_json.is_(None),
         Recipe.ingredients_text.isnot(None),
     )
     if exclude_dishes:
@@ -100,7 +104,10 @@ def get_fallback_recommendation(
     if not ingredients:
         return None
 
-    excluded = set(exclude_dishes or [])
+    excluded=set(exclude_dishes or [])
+    structured=match_pantry(db,ingredients,count,excluded)
+    if structured:
+        return structured
     first_ingredient = _normalized_ingredient(ingredients[0])
     cached_candidates = _old_cache_dishes(db, first_ingredient)
     if require_complete:
@@ -111,7 +118,7 @@ def get_fallback_recommendation(
         ]
     cached = _unique_dishes(
         cached_candidates,
-        excluded,
+        excluded | managed_names(db),
         count,
     )
     if cached:

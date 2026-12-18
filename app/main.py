@@ -3,6 +3,8 @@ from contextlib import asynccontextmanager
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
+from sqlalchemy.exc import OperationalError
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import (
@@ -19,7 +21,11 @@ from app.crawler.scheduler import (
     scheduled_recipe_scrape,
     seed_data,
 )
-from app.database import Base, engine
+from app.database import Base, engine, SessionLocal
+from app.kitchen.assistant import daily_review
+from app.kitchen.library import install_starters
+from app.migrations.recipe_library import migrate_recipe_library
+from app.routers import kitchen, rooms
 from app.routers import admin, recipe, recommend, recommend_progressive, trending
 from app.schemas import HealthResponse
 
@@ -35,6 +41,10 @@ scheduler = BackgroundScheduler()
 async def lifespan(app: FastAPI):
     # Startup
     Base.metadata.create_all(bind=engine)
+    from app.migrations.add_trend_freshness import migrate_trend_freshness
+    # Required for current queries; a failed migration must fail startup.
+    migrate_trend_freshness(engine)
+    migrate_recipe_library(engine)
     try:
         from app.migrations.backfill_v1_9_0 import migrate_v1_9_0
         migrate_v1_9_0(engine)
@@ -50,6 +60,10 @@ async def lifespan(app: FastAPI):
             "steps_source 迁移失败，跳过继续启动", exc_info=True
         )
     seed_data()
+    with SessionLocal() as db:
+        install_starters(db)
+    scheduler.add_job(daily_review, "cron", hour=4, minute=15, timezone="Asia/Shanghai",
+                      id="kitchen_review", replace_existing=True, max_instances=1)
 
     if CRAWL_USE_SMART_SCHEDULE:
         # 智能调度：在指定时间点执行（默认饭点前 + 早晚）
@@ -125,6 +139,25 @@ app.include_router(recommend.router)
 app.include_router(recommend_progressive.router)
 app.include_router(recipe.router)
 app.include_router(admin.router)
+app.include_router(kitchen.router)
+app.include_router(rooms.router)
+
+
+@app.exception_handler(OperationalError)
+async def database_busy(request, exc):
+    # A SQLite read transaction upgraded during another writer can fail immediately.
+    if "locked" not in str(exc.orig).lower() and "busy" not in str(exc.orig).lower():
+        raise exc
+    return JSONResponse(status_code=409 if request.method != "GET" else 503,
+                        content={"detail":"数据正在更新，请刷新后重试"})
+
+
+@app.middleware("http")
+async def no_shared_cache(request, call_next):
+    result = await call_next(request)
+    if request.url.path.startswith(("/api/kitchen", "/api/meals", "/api/library")):
+        result.headers["Cache-Control"] = "no-store"
+    return result
 
 
 @app.get("/api/health", response_model=HealthResponse)

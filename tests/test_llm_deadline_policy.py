@@ -1,4 +1,4 @@
-"""哪些大模型调用带总时限：面向小程序的实时接口带，后台任务不带。
+"""哪些大模型调用带总时限：实时接口和有有效期的快报选菜有总时限，其他后台任务不带。
 
 做法是换掉 llm 的底层补全，记录每次调用拿到的总时限；调用点本身照常运行。
 """
@@ -29,7 +29,10 @@ class RecordingCompletion:
         self.reply = DISHES_REPLY
         self.deadlines: list[float | None] = []
 
-    async def __call__(self, request: dict, deadline_seconds: float | None) -> str:
+    async def __call__(
+        self, request: dict, deadline_seconds: float | None, *, single_attempt: bool = False
+    ) -> str:
+        self.single_attempt = single_attempt
         self.deadlines.append(deadline_seconds)
         return self.reply
 
@@ -100,13 +103,20 @@ def test_pregeneration_has_no_total_deadline(db, completion):
     assert completion.deadlines == [None]
 
 
-def test_daily_digest_has_no_total_deadline(db, sample_trends, completion):
+def test_digest_stops_at_the_remaining_window(db, completion, monkeypatch):
+    from datetime import datetime, timezone
     from app.crawler.ai_digest import generate_daily_digest
+    from app.models import FoodTrend
 
-    completion.reply = '{"summary": "火锅最火", "top_foods": ["火锅"], "recommendation": "吃火锅"}'
+    now = datetime(2026, 12, 17, 15, 59, 40, tzinfo=timezone.utc)
+    monkeypatch.setattr("app.crawler.ai_digest.utc_now", lambda: now)
+    db.add(FoodTrend(food_name="火锅", source="toutiao", observed_at=now))
+    db.commit()
+    completion.reply = '{"food_names":["火锅"]}'
 
     assert generate_daily_digest(db) is not None
-    assert completion.deadlines == [None]
+    assert completion.deadlines == [19]
+    assert completion.single_attempt is True
 
 
 def test_title_extraction_has_no_total_deadline(completion, monkeypatch):
@@ -123,10 +133,10 @@ def test_title_extraction_has_no_total_deadline(completion, monkeypatch):
     assert completion.deadlines == [None]
 
 
-def test_alias_merge_has_no_total_deadline(client, sample_trends, completion):
+def test_alias_merge_has_no_total_deadline(owner_client, sample_trends, completion):
     completion.reply = '{"groups": []}'
 
-    response = client.post("/api/admin/merge-aliases")
+    response = owner_client.post("/api/admin/merge-aliases")
 
     assert response.status_code == 200
     assert completion.deadlines == [None]

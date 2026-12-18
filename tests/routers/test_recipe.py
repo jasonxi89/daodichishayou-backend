@@ -1,7 +1,4 @@
-import json
-from unittest.mock import patch, MagicMock
-
-import pytest
+from unittest.mock import patch
 
 from app.models import Recipe
 
@@ -194,6 +191,7 @@ def test_list_recipes_sorted_by_rating(client, db):
 
 def test_trigger_scrape(client, db, monkeypatch):
     monkeypatch.setattr("app.routers.recipe.RECIPE_SCRAPE_ENABLED", True)
+    monkeypatch.setenv("KITCHEN_ADMIN_TOKEN", "x" * 32)
     with patch("app.routers.recipe.run_recipe_scrapers") as mock_scrape:
         from app.schemas import CrawlResult
 
@@ -205,7 +203,7 @@ def test_trigger_scrape(client, db, monkeypatch):
                 message="done",
             )
         ]
-        resp = client.post("/api/recipes/scrape")
+        resp = client.post("/api/recipes/scrape", headers={"Authorization": "Bearer " + "x" * 32})
     assert resp.status_code == 200
     data = resp.json()
     assert len(data) == 1

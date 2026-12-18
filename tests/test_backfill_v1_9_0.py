@@ -1,5 +1,4 @@
-import pytest
-from sqlalchemy import create_engine, inspect, select, text
+from sqlalchemy import inspect, select, text
 from sqlalchemy.orm import Session
 
 from app.database import Base
@@ -7,12 +6,8 @@ from app.migrations.backfill_v1_9_0 import migrate_v1_9_0
 from app.models import FoodAlias, FoodTrend
 
 
-def _make_engine():
-    return create_engine("sqlite:///:memory:")
-
-
-def test_backfill_adds_canonical_name_column_if_missing():
-    engine = _make_engine()
+def test_backfill_adds_canonical_name_column_if_missing(migration_engine):
+    engine = migration_engine
     # 模拟 v1.8.1 schema：先建一个没有新列的 food_trends
     with engine.connect() as conn:
         conn.execute(text(
@@ -67,8 +62,8 @@ def test_backfill_adds_canonical_name_column_if_missing():
     assert "promoted_to_trends" in cols_disc
 
 
-def test_backfill_sets_canonical_name_to_food_name():
-    engine = _make_engine()
+def test_backfill_sets_canonical_name_to_food_name(migration_engine):
+    engine = migration_engine
     Base.metadata.create_all(engine)
     with Session(engine) as s:
         s.add(FoodTrend(food_name="火锅", source="manual", heat_score=90, post_count=100))
@@ -83,8 +78,8 @@ def test_backfill_sets_canonical_name_to_food_name():
             assert r.canonical_name == r.food_name
 
 
-def test_backfill_is_idempotent():
-    engine = _make_engine()
+def test_backfill_is_idempotent(migration_engine):
+    engine = migration_engine
     Base.metadata.create_all(engine)
     with Session(engine) as s:
         s.add(FoodTrend(food_name="火锅", source="manual", heat_score=90, post_count=100))
@@ -99,8 +94,8 @@ def test_backfill_is_idempotent():
         assert names.count("火锅") == 1  # 不重复插入
 
 
-def test_backfill_seeds_food_aliases_self_reference():
-    engine = _make_engine()
+def test_backfill_seeds_food_aliases_self_reference(migration_engine):
+    engine = migration_engine
     Base.metadata.create_all(engine)
     with Session(engine) as s:
         s.add(FoodTrend(food_name="火锅", source="manual", heat_score=90, post_count=100))
