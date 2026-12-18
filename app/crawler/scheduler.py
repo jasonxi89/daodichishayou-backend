@@ -2,7 +2,7 @@ import json
 import logging
 from datetime import datetime, timezone
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app.crawler.ai_extractor import ExtractedFoodItem, extract_foods_from_titles
@@ -16,7 +16,7 @@ from app.crawler.xiachufang import XiachufangScraper
 from app.database import SessionLocal
 from app.models import AIDiscoveredFood, CrawlLog, FoodAlias, FoodTrend, FoodTrendSnapshot, Recipe
 from app.schemas import CrawlResult
-from app.services.trending import business_day_bounds, business_day_start, fresh_trend_filters, utc_now
+from app.services.trending import TREND_MAX_AGE, as_utc, business_day_bounds, business_day_start, fresh_trend_filters, utc_now
 
 logger = logging.getLogger(__name__)
 
@@ -342,15 +342,18 @@ def _save_ai_discoveries_from_extracted(
 
 def _save_candidates(db: Session, items: list[FoodTrendItem]) -> None:
     """把候选源（如 baidu_suggest）的 items 写入 ai_discovered_foods，不入主表。"""
+    observed_at = utc_now()
     for item in items:
         existing = db.execute(
             select(AIDiscoveredFood).where(AIDiscoveredFood.food_name == item.food_name)
         ).scalar_one_or_none()
         if existing:
             existing.discovery_count += 1
+            existing.baidu_observed_at = observed_at
         else:
             db.add(AIDiscoveredFood(
                 food_name=item.food_name,
+                baidu_observed_at=observed_at,
                 category=item.category,
             ))
     db.commit()
@@ -358,11 +361,11 @@ def _save_candidates(db: Session, items: list[FoodTrendItem]) -> None:
 
 def _promote_candidates(db: Session) -> None:
     """把有其他源佐证的候选词晋级到 food_trends（source='baidu_suggest'）。"""
-    pending = db.execute(
-        select(AIDiscoveredFood).where(AIDiscoveredFood.promoted_to_trends.is_(False))
-    ).scalars().all()
-
     now = utc_now()
+    pending = db.scalars(select(AIDiscoveredFood).where(
+        AIDiscoveredFood.baidu_observed_at > now - TREND_MAX_AGE,
+        AIDiscoveredFood.baidu_observed_at <= now,
+    )).all()
     for candidate in pending:
         corroboration = db.execute(
             select(FoodTrend).where(
@@ -382,10 +385,14 @@ def _promote_candidates(db: Session) -> None:
             )
         ).scalar_one_or_none()
         new_score = int(corroboration.heat_score * 0.8)
+        observed = candidate.baidu_observed_at
         if existing_bs:
+            if existing_bs.observed_at and as_utc(existing_bs.observed_at) >= as_utc(observed):
+                continue
             existing_bs.heat_score = new_score
+            existing_bs.canonical_name = corroboration.canonical_name or candidate.food_name
             existing_bs.updated_at = datetime.now(timezone.utc)
-            existing_bs.observed_at = corroboration.observed_at
+            existing_bs.observed_at = observed
         else:
             db.add(FoodTrend(
                 food_name=candidate.food_name,
@@ -393,8 +400,8 @@ def _promote_candidates(db: Session) -> None:
                 heat_score=new_score,
                 post_count=candidate.discovery_count,
                 category=candidate.category,
-                canonical_name=candidate.food_name,
-                observed_at=corroboration.observed_at,
+                canonical_name=corroboration.canonical_name or candidate.food_name,
+                observed_at=observed,
             ))
         candidate.promoted_to_trends = True
 
@@ -435,21 +442,23 @@ def _save_recipes(db: Session, items: list[RecipeItem]) -> int:
         )
 
         if existing:
-            if existing.revision or existing.catalog_state != "standard":
-                continue
-            existing.name = item.name
-            existing.rating = item.rating
-            existing.made_count = item.made_count
-            existing.image_url = item.image_url or existing.image_url
-            existing.author = item.author or existing.author
-            existing.ingredients_json = ingredients_json or existing.ingredients_json
-            existing.ingredients_text = item.ingredients_text or existing.ingredients_text
+            values = dict(
+                name=item.name, rating=item.rating, made_count=item.made_count,
+                image_url=item.image_url or existing.image_url, author=item.author or existing.author,
+                ingredients_json=ingredients_json or existing.ingredients_json,
+                ingredients_text=item.ingredients_text or existing.ingredients_text,
+                category=item.category or existing.category,
+                list_source=item.list_source or existing.list_source,
+                updated_at=datetime.now(timezone.utc),
+            )
             if steps_json:
-                existing.steps_source = "scraped"
-                existing.steps_json = steps_json
-            existing.category = item.category or existing.category
-            existing.list_source = item.list_source or existing.list_source
-            existing.updated_at = datetime.now(timezone.utc)
+                values.update(steps_source="scraped", steps_json=steps_json)
+            saved=db.execute(update(Recipe).where(
+                Recipe.id==existing.id,Recipe.catalog_state=="standard",Recipe.revision==0,
+                Recipe.draft_revision.is_(None),
+            ).values(**values).execution_options(synchronize_session=False))
+            if not saved.rowcount:
+                continue
         else:
             db.add(
                 Recipe(

@@ -30,6 +30,8 @@ class Reply(BaseModel):
     votes: list[Literal[-1, 0, 1]] = Field(default_factory=list, max_length=30)
     order: list[int] = Field(default_factory=list, max_length=30)
     people: int = Field(1, ge=1, le=12)
+    revision: int | None = Field(None, ge=0)
+    order_token: str | None = Field(None, min_length=32, max_length=64, pattern="^[A-Za-z0-9_-]+$")
 
 
 def hashed(code):
@@ -57,6 +59,7 @@ def view(room, data, owner=False):
     )
     if owner and room.kind == "family":
         info["orders"] = list(data["orders"].values())
+        info["revision"] = room.revision
     if room.kind == "family" and info["closed"]:
         info["people"] = sum(order["people"] for order in data["orders"].values())
     return info
@@ -85,7 +88,13 @@ def invite(body: Invite, db: Session = Depends(get_db)):
 @router.get("/{code}")
 def room_state(code: str, db: Session = Depends(get_db), x_meal_key: str = Header("")):
     room, data = load_room(db, code)
-    return view(room, data, is_owner(room, x_meal_key))
+    owner = is_owner(room, x_meal_key)
+    result = view(room, data, owner)
+    if not owner and room.kind == "family" and not result["closed"]:
+        # A guest can persist this random token *before* the first write. An HTTP
+        # retry with the same token cannot inflate the head count.
+        result["order_token"] = secrets.token_urlsafe(24)
+    return result
 
 
 def commit(db, room, data):
@@ -108,6 +117,8 @@ def reply(code: str, body: Reply, db: Session = Depends(get_db), x_meal_key: str
     room, data = load_room(db, code)
     if "result" in data:
         raise HTTPException(409, "这一餐已经定了")
+    if x_meal_key and is_owner(room, x_meal_key):
+        raise HTTPException(403, "发起人不能代替受邀人提交")
     foods = data["foods"]
     if room.kind == "duo":
         if len(body.votes) != len(foods):
@@ -123,10 +134,13 @@ def reply(code: str, body: Reply, db: Session = Depends(get_db), x_meal_key: str
         raise HTTPException(422, "请选择菜单上的菜")
     if x_meal_key and hashed(x_meal_key) not in data["orders"]:
         raise HTTPException(403, "点菜凭证无效")
-    if not x_meal_key and len(data["orders"]) >= 20:
+    key = x_meal_key or body.order_token or secrets.token_urlsafe(24)
+    participant = hashed(key)
+    if participant not in data["orders"] and len(data["orders"]) >= 20:
         raise HTTPException(409, "点菜人数已满")
-    key = x_meal_key or secrets.token_urlsafe(24)
-    data["orders"][hashed(key)] = {
+    if not x_meal_key and participant in data["orders"]:
+        return {**view(room, data), "guest": key}
+    data["orders"][participant] = {
         "people": body.people,
         "foods": list(dict.fromkeys(foods[i] for i in body.order)),
     }
@@ -139,6 +153,8 @@ def close(code: str, body: Reply, db: Session = Depends(get_db), x_meal_key: str
     room, data = load_room(db, code)
     if not is_owner(room, x_meal_key):
         raise HTTPException(403, "只允许发起人操作")
+    if body.revision != room.revision:
+        raise HTTPException(409, "点单有更新，请重新核对后确认")
     if (
         room.kind != "family"
         or "result" in data

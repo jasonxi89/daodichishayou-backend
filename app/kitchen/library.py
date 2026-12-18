@@ -5,10 +5,11 @@ import uuid
 from pathlib import Path
 
 from fastapi import HTTPException
-from sqlalchemy import select, update
+from sqlalchemy import select, update, delete
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.kitchen.catalog import Catalog
 from app.kitchen.quality import PUBLIC, REVIEWED, Document, document, normalize, problems
 from app.models import Recipe, RecipeAlias, RecipeRevision
 
@@ -98,6 +99,8 @@ def record(
             else current
         )
         errors = problems(doc, strict=True)
+        if not doc.main:
+            errors.append("请指定至少一种主料")
         if action == "feature" and (
             not doc.main
             or not doc.servings
@@ -109,6 +112,8 @@ def record(
             raise HTTPException(422, "；".join(errors))
         state = "premium" if action == "feature" else "reviewed"
     elif action == "disable":
+        if row.catalog_state == "draft":
+            raise HTTPException(422, "未发布的菜谱可直接放弃草稿")
         doc, state = current, "hidden"
     elif action == "restore":
         if target is None:
@@ -124,10 +129,19 @@ def record(
         raise HTTPException(422, "操作无效")
 
     original = snapshot(row, current, row.catalog_state)
+    conditions = [Recipe.id == row.id, Recipe.revision == expected]
+    if action == "backfill":
+        conditions.extend(
+            (
+                Recipe.catalog_state == "standard",
+                Recipe.draft_revision.is_(None),
+                Recipe.steps_json.is_(None),
+            )
+        )
     if (
         db.execute(
             update(Recipe)
-            .where(Recipe.id == row.id, Recipe.revision == expected)
+            .where(*conditions)
             .values(revision=expected + 1)
             .execution_options(synchronize_session=False)
         ).rowcount
@@ -135,7 +149,7 @@ def record(
     ):
         db.rollback()
         raise HTTPException(409, "菜谱已变化，请刷新")
-    if expected == 0:
+    if expected == 0 and row.catalog_state != "draft":
         db.add(original)
     row.revision = expected + 1
     if action in ("draft", "generate", "suggest", "backfill"):
@@ -143,9 +157,9 @@ def record(
     elif action == "discard":
         row.draft_revision = None
     else:
+        row.draft_revision = None
         if action != "disable":
             apply_document(row, doc)
-            row.draft_revision = None
             # Ratings belong to the original source, not to a replacement version.
             row.rating, row.made_count, row.author = None, 0, None
         row.catalog_state = state
@@ -164,6 +178,25 @@ def record(
         raise HTTPException(409, "菜名或别名已被其他已审核菜谱使用") from exc
     db.refresh(row)
     return row
+
+
+def discard_new(db: Session, row: Recipe, expected: int):
+    """Only an explicitly discarded, never-published draft is removable."""
+    item_id = row.id
+    removed = db.execute(
+        delete(Recipe).where(
+            Recipe.id == item_id,
+            Recipe.catalog_state == "draft",
+            Recipe.revision == expected,
+            Recipe.source_url.startswith("draft:"),
+        )
+    )
+    if not removed.rowcount:
+        db.rollback()
+        raise HTTPException(409, "草稿已变化，请刷新")
+    db.execute(delete(RecipeRevision).where(RecipeRevision.recipe_id == item_id))
+    db.commit()
+    return {"id": item_id, "deleted": True}
 
 
 def new_draft(db: Session, doc: Document, *, action: str = "draft") -> Recipe:
@@ -187,32 +220,45 @@ def public_card(row: Recipe):
 
 
 def resolve(db: Session, name: str) -> dict:
-    """Only exact dishes and approved aliases can be opened as the chosen dish."""
-    alias = db.get(RecipeAlias, normalize(name))
-    related = []
-    if alias:
-        item = public_card(get_row(db, alias.recipe_id))
+    """Rank normalized exact matches before limiting related titles."""
+    key = normalize(name)
+    policy = Catalog(db)
+    if key in policy.muted:
+        return {"match": "missing", "recipe": None, "related": [], "disabled": True}
+    selected = policy.active.get(key)
+    if selected:
+        row = db.get(Recipe, selected)
+        item = public_card(row) if row else None
         if item:
-            return {"match": "verified", "recipe": item, "related": []}
-    stmt = (
-        select(Recipe)
-        .where(Recipe.name.contains(name, autoescape=True), Recipe.catalog_state.in_(PUBLIC))
-        .order_by(
-            (Recipe.name == name).desc(),
-            Recipe.catalog_state.in_(REVIEWED).desc(),
-            (Recipe.list_source == "builtin").desc(),
-            Recipe.rating.desc(),
-            Recipe.made_count.desc(),
-            Recipe.id,
-        )
+            return {
+                "match": "verified" if row.catalog_state in REVIEWED else "exact",
+                "recipe": item,
+                "related": [],
+            }
+    # SQLite LIKE is not Unicode-normalized. Scan only IDs and titles before fetching details.
+    titles = db.execute(
+        select(Recipe.id, Recipe.name)
+        .where(Recipe.catalog_state.in_(PUBLIC))
+        .order_by(Recipe.rating.desc(), Recipe.made_count.desc(), Recipe.id)
     )
-    for row in db.scalars(stmt):
-        item = public_card(row)
-        if not item:
+    exact, others = [], []
+    for item_id, title in titles:
+        norm = normalize(title)
+        if norm in policy.muted or policy.active.get(norm, item_id) != item_id:
             continue
-        if normalize(row.name) == normalize(name):
-            return {"match": "exact", "recipe": item, "related": []}
-        related.append({"id": row.id, "name": row.name})
-        if len(related) == 3:
-            break
+        if norm == key:
+            exact.append(item_id)
+        elif key in norm:
+            others.append(item_id)
+    for item_id in exact:
+        row = db.get(Recipe, item_id)
+        if row and (card := public_card(row)):
+            return {"match": "exact", "recipe": card, "related": []}
+    related = []
+    for item_id in others:
+        row = db.get(Recipe, item_id)
+        if row and public_card(row):
+            related.append({"id": row.id, "name": row.name})
+            if len(related) == 3:
+                break
     return {"match": "related" if related else "missing", "recipe": None, "related": related}

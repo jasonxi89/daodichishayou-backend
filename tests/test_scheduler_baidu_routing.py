@@ -40,9 +40,8 @@ def test_promote_candidates_only_promotes_when_other_sources_have_it(db):
         heat_score=90, post_count=1000,
         canonical_name="火锅",
     ))
-    db.add(AIDiscoveredFood(food_name="火锅", category="火锅"))
-    db.add(AIDiscoveredFood(food_name="奶茶", category="饮品"))
     db.commit()
+    _save_candidates(db, [FoodTrendItem("火锅", category="火锅"), FoodTrendItem("奶茶", category="饮品")])
 
     _promote_candidates(db)
 

@@ -47,8 +47,14 @@ def test_family_multiple_edits_and_confirmation(client):
         {"people": 1, "foods": ["米饭", "青椒炒蛋"]},
     ]
     assert client.post(url + "/close", json={"order": [0]}).status_code == 403
-    assert client.post(url + "/close", json={"order": [4]}, headers=owner).status_code == 409
-    assert client.post(url + "/close", json={"order": [1]}, headers=owner).json()["closed"]
+    revision = client.get(url, headers=owner).json()["revision"]
+    assert (
+        client.post(url + "/close", json={"order": [4], "revision": revision}, headers=owner).status_code
+        == 409
+    )
+    assert client.post(url + "/close", json={"order": [1], "revision": revision}, headers=owner).json()[
+        "closed"
+    ]
     final = client.get(url).json()
     assert final["result"] == ["青椒炒蛋"]
     assert final["people"] == 3
@@ -63,3 +69,30 @@ def test_limits(client):
     for i in range(21):
         result = client.post(BASE + "/" + r["code"] + "/reply", json={"order": [0]})
         assert result.status_code == (409 if i == 20 else 200)
+
+
+def test_retry_same_guest_then_change_requires_latest_revision(client):
+    r = client.post(BASE, json={"kind": "family", "foods": ["番茄炒蛋", "青椒炒蛋"]}).json()
+    url = BASE + "/" + r["code"]
+    owner = {"X-Meal-Key": r["owner"]}
+    token = client.get(url).json()["order_token"]
+    payload = {"order": [0], "people": 2, "order_token": token}
+    first = client.post(url + "/reply", json=payload).json()
+    assert client.post(url + "/reply", json=payload).json()["guest"] == first["guest"]
+    snapshot = client.get(url, headers=owner).json()
+    assert snapshot["orders"] == [{"people": 2, "foods": ["番茄炒蛋"]}]
+    client.post(
+        url + "/reply", headers={"X-Meal-Key": first["guest"]}, json={"order": [1], "people": 6}
+    ).raise_for_status()
+    assert (
+        client.post(
+            url + "/close", headers=owner, json={"order": [0], "revision": snapshot["revision"]}
+        ).status_code
+        == 409
+    )
+    assert client.post(url + "/close", headers=owner, json={"order": [0]}).status_code == 409
+    live = client.get(url, headers=owner).json()
+    final = client.post(
+        url + "/close", headers=owner, json={"order": [1], "revision": live["revision"]}
+    ).json()
+    assert final["result"] == ["青椒炒蛋"] and final["people"] == 6

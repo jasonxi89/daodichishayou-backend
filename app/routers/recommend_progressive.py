@@ -28,7 +28,9 @@ from app.schemas import (
 )
 from app.services import llm
 from app.kitchen.quality import check_generated
-from app.kitchen.matching import match_pantry, managed_names
+from app.kitchen.matching import match_pantry, safe_suggestions
+from app.kitchen.catalog import Catalog
+from app.kitchen.quality import normalize
 from app.services.recommend_fallback import get_fallback_recommendation
 from app.services.recommend_cache import (
     get_cached_recommendation,
@@ -78,7 +80,7 @@ def generate_quick_dishes_via_llm(
     if not isinstance(data.get("dishes"), list):
         raise ValueError("LLM response must contain a dishes list")
     dishes = [
-        QuickRecommendedDish.model_validate(item)
+        QuickRecommendedDish.from_model_output(item)
         for item in data["dishes"][:count]
     ]
     if not dishes:
@@ -119,7 +121,7 @@ def generate_steps_via_llm(
     )
     raw_text = llm.complete_text(STEPS_SYSTEM_PROMPT, user_prompt)
     # RecommendedDish 的校验已保证配料和步骤非空
-    return check_generated(RecommendedDish.model_validate(llm.parse_json_object(raw_text)), dish_name)
+    return check_generated(RecommendedDish.from_model_output(llm.parse_json_object(raw_text)), dish_name)
 
 
 def _stream_frame(frame: dict) -> str:
@@ -159,7 +161,7 @@ async def _stream_steps_from_llm(
                 raw_parts.append(text)
                 yield _stream_frame({"type": "delta", "text": text})
 
-        dish = RecommendedDish.model_validate(
+        dish = RecommendedDish.from_model_output(
             llm.parse_json_object("".join(raw_parts))
         )
         check_generated(dish, dish_name)
@@ -180,7 +182,8 @@ def _quick_from_full(
 ) -> list[QuickRecommendedDish]:
     return [
         QuickRecommendedDish(
-            name=dish.name,
+            name=dish.name,recipe_id=dish.recipe_id,revision=dish.revision,
+            source=dish.source,tier=dish.tier, known_ingredients=dish.known_ingredients,
             summary=dish.summary,
             difficulty=dish.difficulty,
             cook_time=dish.cook_time,
@@ -238,8 +241,8 @@ async def recommend_quick(
         and not req.allow_extra
         and not req.exclude_dishes
     )
-    if not req.allow_extra and not req.preferences:
-        matched = match_pantry(db, req.ingredients, count, req.exclude_dishes)
+    if not req.preferences:
+        matched = match_pantry(db, req.ingredients, count, req.exclude_dishes, allow_extra=req.allow_extra)
         if matched:
             return QuickRecommendResponse(dishes=_quick_from_full(matched), input_ingredients=req.ingredients)
     if cache_eligible:
@@ -325,7 +328,7 @@ async def recommend_quick(
 
     # Deliberately do not store partial quick payloads in RecommendCache.
     return QuickRecommendResponse(
-        dishes=dishes,
+        dishes=safe_suggestions(db,dishes,req),
         input_ingredients=req.ingredients,
     )
 
@@ -337,16 +340,19 @@ async def recommend_steps(
     db: Session = Depends(get_db),
 ):
     now = datetime.now(timezone.utc)
-    context_is_generic = not req.preferences and not req.allow_extra
-    cached = None
-    if context_is_generic:
-        matched = match_pantry(db, req.ingredients, 1, name=req.dish_name)
+    key=normalize(req.dish_name)
+    policy=Catalog(db)
+    if key in policy.muted:
+        raise HTTPException(404, detail="该配方已停用")
+    cached=None
+    if not req.preferences:
+        matched=match_pantry(db,req.ingredients,1,name=req.dish_name,allow_extra=req.allow_extra)
         if matched:
-            cached = matched.dishes[0]
-        elif req.dish_name in managed_names(db):
-            raise HTTPException(404, detail="该配方已停用或当前主料不足")
-        else:
-            cached = _find_cached_dish(db, req.dish_name, req.ingredients, now)
+            cached=matched.dishes[0]
+        elif key in policy.managed:
+            raise HTTPException(404,detail="当前主料不足")
+        elif not req.allow_extra:
+            cached=_find_cached_dish(db, req.dish_name, req.ingredients, now)
     if cached:
         if stream:
             return StreamingResponse(

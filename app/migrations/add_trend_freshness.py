@@ -14,6 +14,7 @@ def migrate_trend_freshness(engine: Engine) -> None:
     tables = set(inspect(engine).get_table_names())
     with engine.begin() as conn:
         for table, column in (
+            ("ai_discovered_foods", "baidu_observed_at"),
             ("food_trends", "observed_at"),
             ("food_trend_snapshots", "observed_at"),
             ("food_digests", "valid_until"),

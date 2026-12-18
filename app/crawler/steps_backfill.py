@@ -11,7 +11,8 @@ import logging
 import time
 from collections.abc import Callable
 
-from sqlalchemy import or_, select
+from fastapi import HTTPException
+from sqlalchemy import or_, select, update
 from sqlalchemy.orm import Session
 
 from app.models import Recipe
@@ -84,22 +85,37 @@ def backfill_steps_via_llm(
     )
     if limit:
         stmt = stmt.limit(limit)
-    targets = db.execute(stmt).scalars().all()
+    # Freeze versions, not ORM instances that expire after each commit.
+    targets = [(r.id, r.revision) for r in db.scalars(stmt)]
+    db.rollback()
 
     stats = _new_stats()
     consecutive = 0
     total = len(targets)
-    for recipe in targets:
+    for item_id, expected in targets:
         stats["processed"] += 1
+        recipe = db.get(Recipe, item_id)
+        if (not recipe or recipe.revision != expected or recipe.catalog_state != "standard"
+                or recipe.draft_revision is not None):
+            db.rollback()
+            continue
         if dry_run:
             logger.info("[dry-run] would backfill: %s", recipe.name)
             continue
         try:
-            dish = generate(recipe.name, _recipe_ingredient_names(recipe))
-            doc = for_dish(dish, recipe.name)
+            name, materials = recipe.name, _recipe_ingredient_names(recipe)
+            db.rollback()
+            dish = generate(name, materials)
+            doc = for_dish(dish, name)
             if missing_mains(doc):
                 raise ValueError("步骤和主料不一致")
-            record(db, recipe, recipe.revision, "backfill", doc)
+            try:
+                record(db, recipe, expected, "backfill", doc)
+            except HTTPException as exc:
+                if exc.status_code != 409:
+                    raise
+                db.rollback()
+                continue
             stats["updated"] += 1
             consecutive = 0
             logger.info(
@@ -157,35 +173,52 @@ def backfill_steps_via_scrape(
             ),
             Recipe.source_url.like("%xiachufang.com%"),
             Recipe.catalog_state == "standard",
-            Recipe.revision == 0,
+            Recipe.draft_revision.is_(None),
         )
         .order_by(Recipe.made_count.desc())
     )
     if limit:
         stmt = stmt.limit(limit)
-    targets = db.execute(stmt).scalars().all()
+    # Freeze versions, not ORM instances that expire after each commit.
+    targets = [(r.id, r.revision) for r in db.scalars(stmt)]
+    db.rollback()
 
     stats = _new_stats()
     consecutive = 0
     total = len(targets)
-    for recipe in targets:
+    for item_id, expected in targets:
         stats["processed"] += 1
+        recipe = db.get(Recipe, item_id)
+        if (not recipe or recipe.revision != expected or recipe.catalog_state != "standard"
+                or recipe.draft_revision is not None):
+            db.rollback()
+            continue
         if dry_run:
             logger.info("[dry-run] would scrape: %s", recipe.source_url)
             continue
         try:
-            html = fetch(recipe.source_url)
+            url, name = recipe.source_url, recipe.name
+            db.rollback()
+            html = fetch(url)
             if _is_captcha_page(html):
                 stats["captcha"] = True
                 logger.error("CAPTCHA 触发，立即停止补爬（已处理 %d/%d）",
                              stats["processed"], total)
                 break
-            item = RecipeItem(name=recipe.name, source_url=recipe.source_url)
+            item = RecipeItem(name=name, source_url=url)
             _parse_detail_page(html, item)
             if not item.steps:
                 raise ValueError("page has no parseable steps")
-            recipe.steps_json = json.dumps(item.steps, ensure_ascii=False)
-            recipe.steps_source = STEPS_SOURCE_SCRAPED
+            written = db.execute(update(Recipe).where(
+                Recipe.id == item_id, Recipe.revision == expected,
+                Recipe.catalog_state == "standard", Recipe.draft_revision.is_(None),
+                Recipe.source_url == url, Recipe.name == name,
+                or_(Recipe.steps_json.is_(None), Recipe.steps_source == STEPS_SOURCE_LLM),
+            ).values(steps_json=json.dumps(item.steps, ensure_ascii=False),
+                     steps_source=STEPS_SOURCE_SCRAPED).execution_options(synchronize_session=False))
+            if not written.rowcount:
+                db.rollback()
+                continue
             db.commit()
             stats["updated"] += 1
             consecutive = 0

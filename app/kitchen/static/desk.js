@@ -74,7 +74,7 @@ async function request(path, body) {
   })
   if (!res.ok) {
     if (res.status === 401 || (res.status === 503 && path.startsWith('dashboard'))) logout()
-    const info = await res.json()
+    const info = await res.json().catch(() => ({ detail: `服务暂不可用（HTTP ${res.status}）` }))
     throw Error(typeof info.detail === 'string' ? info.detail : '请核对菜名、每行字段和用量')
   }
   return res.json()
@@ -84,7 +84,7 @@ function work(fn) {
     if (e) e.preventDefault()
     if (busy) return
     busy = true
-    const buttons = document.querySelectorAll('button:not(:disabled)')
+    const buttons = document.querySelectorAll('button:not(:disabled), #days:not(:disabled)')
     buttons.forEach((b) => (b.disabled = true))
     try {
       await fn(e)
@@ -176,7 +176,8 @@ async function refresh() {
   for (const prop of ['popular', 'misses']) {
     const nodes = data[prop].map((v) =>
       row(v.name, '按菜名统计', v.count + ' 次', '查找或补录', () => {
-        const found = items.find((i) => i.name === v.name)
+        const norm = (n) => n.normalize('NFKC').replace(/\s+/g, '').toLowerCase()
+        const found = items.find((i) => [i.name, ...i.aliases].some((n) => norm(n || '') === norm(v.name)))
         if (found) return openItem(found.id)
         showEditor(null, v.name)
       })
@@ -241,8 +242,9 @@ function showEditor(item, name = '') {
     new Option('当前记录', ''),
     ...(item?.versions || []).map((v) => new Option('v' + v.rev + ' ' + labels[v.action], String(v.rev)))
   )
-  el('publish').hidden = el('disable').hidden = !item
-  el('generate').hidden = !item || !!draft || !data.ai_limit
+  el('publish').hidden = !item
+  el('disable').hidden = !item || item.state === 'draft'
+  el('generate').hidden = !!draft || !data.ai_limit
   el('discard').hidden = !draft
   compare()
   if (!el('editor').open) el('editor').showModal()
@@ -271,8 +273,16 @@ function doc() {
     aliases: values('aliases', /[、,，]/),
   }
 }
+function draftWarning() {
+  return current?.draft ? '停用并清除当前草稿？仍可查看历史版本。' : '暂时下架此菜谱？'
+}
 async function act(action) {
-  if (changed && action !== 'draft') throw Error('请先保存改动，或关闭后重开')
+  if (
+    changed &&
+    action !== 'draft' &&
+    !(action === 'generate' && !current && !field('steps').value && !field('ingredients').value)
+  )
+    throw Error('请先保存改动，或关闭后重开')
   if (
     action !== 'draft' &&
     !confirm(
@@ -280,7 +290,7 @@ async function act(action) {
         approve: '确认已逐项核对内容，并发布保存的版本？',
         feature: '确认本人已试做，并发布为精品？',
         generate: '使用模型生成草稿并独立复核？会占用今日额度。',
-        disable: '暂时下架此菜谱？',
+        disable: draftWarning(),
         restore: '将这个历史发布版恢复为当前版本？',
         discard: '放弃当前草稿？',
       }[action]
@@ -295,7 +305,15 @@ async function act(action) {
         document: payload,
         target: action === 'restore' ? Number(el('versions').value) : undefined,
       })
-    : await request('items', payload)
+    : action === 'generate'
+      ? await request('generate', { name: field('name').value.trim() })
+      : await request('items', payload)
+  if (result.deleted) {
+    el('editor').close()
+    await refresh()
+    tell('已放弃新菜谱草稿')
+    return
+  }
   showEditor(result)
   await refresh()
   tell(action === 'draft' ? '草稿已保存，原版未改动' : '已完成 · v' + result.rev)

@@ -63,6 +63,8 @@ class AIDiscoveredFood(Base):
     category: Mapped[str | None] = mapped_column(String(50), nullable=True)
     source_title: Mapped[str | None] = mapped_column(String(500), nullable=True)
     discovery_count: Mapped[int] = mapped_column(Integer, default=1)
+    # Only actual Baidu results set this field. AI discoveries use the same table.
+    baidu_observed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     promoted_to_trends: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow

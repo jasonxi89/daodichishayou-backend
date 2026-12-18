@@ -7,7 +7,8 @@ from typing import Any
 from sqlalchemy import Select, func, or_, select
 from sqlalchemy.orm import Session
 
-from app.kitchen.quality import PUBLIC, document, problems
+from app.kitchen.quality import PUBLIC, document, problems, normalize
+from app.kitchen.catalog import Catalog
 from app.models import Recipe
 from app.schemas import RecommendedDish
 
@@ -55,10 +56,13 @@ def _parse_steps(raw_value: str | None) -> list[str]:
 
 def recipe_to_dish(recipe: Recipe) -> RecommendedDish:
     """Convert one semantically complete local recipe."""
-    if problems(document(recipe)):
+    doc = document(recipe)
+    if problems(doc):
         raise ValueError("配方包含无效用料或不安全的做法")
     return RecommendedDish(
         name=recipe.name,
+        recipe_id=recipe.id, revision=recipe.revision, tier=recipe.catalog_state, source=doc.source,
+        known_ingredients=[item.name for item in doc.ingredients],
         summary="经典家常做法",
         ingredients=_parse_ingredients(recipe.ingredients_json),
         steps=_parse_steps(recipe.steps_json),
@@ -73,6 +77,7 @@ def collect_valid_recipes(
     """Scan ranked rows in batches until enough valid recipes are found."""
     dishes: list[RecommendedDish] = []
     offset = 0
+    policy=Catalog(db)
     while len(dishes) < count:
         recipes: Iterable[Recipe] = db.execute(
             statement.offset(offset).limit(_BATCH_SIZE)
@@ -82,6 +87,8 @@ def collect_valid_recipes(
             break
         offset += len(batch)
         for recipe in batch:
+            if not policy.visible(recipe) or normalize(recipe.name) in policy.managed:
+                continue
             try:
                 dishes.append(recipe_to_dish(recipe))
             except (ValueError, TypeError, json.JSONDecodeError):

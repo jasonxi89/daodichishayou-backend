@@ -245,7 +245,9 @@ def identify_ingredients(jpeg: str) -> list:
         {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": jpeg}},
         {"type": "text", "text": "列出可以确认的食材。"},
     ]
-    text = asyncio.run(_complete(request, LLM_TIMEOUT_SECONDS, single_attempt=True))
+    deadline = _total_deadline_seconds.get()
+    timeout = min(deadline, LLM_TIMEOUT_SECONDS) if deadline is not None else LLM_TIMEOUT_SECONDS
+    text = asyncio.run(_complete(request, timeout, single_attempt=True))
     names = parse_json_object(text).get("ingredients")
     if not isinstance(names, list):
         raise ValueError("无食材清单")
