@@ -23,6 +23,7 @@ from app.schemas import (
     IngredientRecommendResponse,
     RecommendedDish,
 )
+from app.kitchen.matching import match_pantry
 from app.services import llm
 from app.services.recipe_search import search_local_recipes as _search_local_recipes
 from app.services.recommend_fallback import get_fallback_recommendation
@@ -157,6 +158,10 @@ async def recommend_by_ingredients(
         and not req.preferences
         and not req.exclude_dishes
     )
+    if not req.allow_extra and not req.preferences:
+        matched = match_pantry(db, req.ingredients, count, req.exclude_dishes)
+        if matched:
+            return matched
     cache_key = make_cache_key(req.ingredients, count)
     if is_cache_eligible:
         cached_response = _get_cached_recommendation(db, cache_key, now)

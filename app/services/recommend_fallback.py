@@ -5,6 +5,8 @@ from collections.abc import Iterable
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
+from app.kitchen.matching import managed_names
+from app.kitchen.quality import PUBLIC
 from app.models import Recipe, RecommendCache
 from app.schemas import IngredientRecommendResponse, RecommendedDish
 from app.services.recipe_search import collect_valid_recipes
@@ -73,6 +75,7 @@ def _local_fallback_dishes(
 
     stmt = select(Recipe).where(
         or_(*conditions),
+        Recipe.catalog_state.in_(PUBLIC),
         Recipe.ingredients_text.isnot(None),
     )
     if exclude_dishes:
@@ -100,7 +103,7 @@ def get_fallback_recommendation(
     if not ingredients:
         return None
 
-    excluded = set(exclude_dishes or [])
+    excluded = set(exclude_dishes or []) | managed_names(db)
     first_ingredient = _normalized_ingredient(ingredients[0])
     cached_candidates = _old_cache_dishes(db, first_ingredient)
     if require_complete:

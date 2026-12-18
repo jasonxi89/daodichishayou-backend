@@ -1,6 +1,6 @@
-"""LLM 补写菜谱步骤（只填空行，落 steps_source='llm'）。
+"""为没有步骤且没有待审草稿的菜谱准备 AI 草稿。审核前不改发布内容。
 
-容器内执行:
+在容器里运行以下命令。
     python scripts/backfill_steps_via_llm.py [--limit N] [--dry-run] [--sleep 0.5]
 """
 import argparse

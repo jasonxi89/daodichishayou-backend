@@ -27,6 +27,8 @@ from app.schemas import (
     RecommendedDish,
 )
 from app.services import llm
+from app.kitchen.quality import check_generated
+from app.kitchen.matching import match_pantry, managed_names
 from app.services.recommend_fallback import get_fallback_recommendation
 from app.services.recommend_cache import (
     get_cached_recommendation,
@@ -117,7 +119,7 @@ def generate_steps_via_llm(
     )
     raw_text = llm.complete_text(STEPS_SYSTEM_PROMPT, user_prompt)
     # RecommendedDish 的校验已保证配料和步骤非空
-    return RecommendedDish.model_validate(llm.parse_json_object(raw_text))
+    return check_generated(RecommendedDish.model_validate(llm.parse_json_object(raw_text)), dish_name)
 
 
 def _stream_frame(frame: dict) -> str:
@@ -160,6 +162,7 @@ async def _stream_steps_from_llm(
         dish = RecommendedDish.model_validate(
             llm.parse_json_object("".join(raw_parts))
         )
+        check_generated(dish, dish_name)
         yield _stream_frame(
             {"type": "complete", "dish": dish.model_dump(mode="json")}
         )
@@ -211,7 +214,10 @@ def _find_cached_dish(
             continue
         for dish in response.dishes:
             if dish.name == dish_name:
-                return dish
+                try:
+                    return check_generated(dish, dish_name)
+                except ValueError:
+                    continue
     return None
 
 
@@ -232,6 +238,10 @@ async def recommend_quick(
         and not req.allow_extra
         and not req.exclude_dishes
     )
+    if not req.allow_extra and not req.preferences:
+        matched = match_pantry(db, req.ingredients, count, req.exclude_dishes)
+        if matched:
+            return QuickRecommendResponse(dishes=_quick_from_full(matched), input_ingredients=req.ingredients)
     if cache_eligible:
         cached = get_cached_recommendation(
             db,
@@ -328,12 +338,15 @@ async def recommend_steps(
 ):
     now = datetime.now(timezone.utc)
     context_is_generic = not req.preferences and not req.allow_extra
-    cached = _find_cached_dish(
-        db,
-        req.dish_name,
-        req.ingredients,
-        now,
-    ) if context_is_generic else None
+    cached = None
+    if context_is_generic:
+        matched = match_pantry(db, req.ingredients, 1, name=req.dish_name)
+        if matched:
+            cached = matched.dishes[0]
+        elif req.dish_name in managed_names(db):
+            raise HTTPException(404, detail="该配方已停用或当前主料不足")
+        else:
+            cached = _find_cached_dish(db, req.dish_name, req.ingredients, now)
     if cached:
         if stream:
             return StreamingResponse(

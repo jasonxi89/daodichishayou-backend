@@ -1,7 +1,7 @@
 """菜谱步骤补全：LLM 补写 + 下厨房真实补爬。
 
 数据优先级（2026-07-18 决策）：scraped（真实抓取）> llm（AI 补写）> 空。
-- LLM 补写只处理 ``steps_json IS NULL`` 的行，落 ``steps_source='llm'``
+- AI 补写仅保存为隔离草稿，不能覆盖发布版。
 - 真实补爬处理 ``steps_json IS NULL`` 或 ``steps_source='llm'`` 的行，
   落 ``steps_source='scraped'``；已是 scraped 的行绝不重抓
 - 两者均逐行 commit（可断点续跑）、连续失败熔断；补爬遇 CAPTCHA 立即停
@@ -15,6 +15,8 @@ from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from app.models import Recipe
+from app.kitchen.library import record
+from app.kitchen.quality import for_dish, missing_mains
 
 logger = logging.getLogger(__name__)
 
@@ -63,7 +65,7 @@ def backfill_steps_via_llm(
     sleep_seconds: float = DEFAULT_LLM_SLEEP_SECONDS,
     max_consecutive_failures: int = DEFAULT_MAX_CONSECUTIVE_FAILURES,
 ) -> dict:
-    """用 LLM 按菜名+配料补写步骤，只填空行，绝不覆盖已有步骤。"""
+    """按菜名和配料为缺少步骤的记录准备待审草稿，updated 统计新增草稿数。"""
     if generate is None:
         from app.routers.recommend_progressive import generate_steps_via_llm
 
@@ -75,6 +77,8 @@ def backfill_steps_via_llm(
         .where(
             Recipe.steps_json.is_(None),
             Recipe.name.isnot(None),
+            Recipe.catalog_state == "standard",
+            Recipe.draft_revision.is_(None),
         )
         .order_by(Recipe.made_count.desc())
     )
@@ -92,12 +96,10 @@ def backfill_steps_via_llm(
             continue
         try:
             dish = generate(recipe.name, _recipe_ingredient_names(recipe))
-            steps = [{"text": s} for s in dish.steps if s]
-            if not steps:
-                raise ValueError("LLM returned empty steps")
-            recipe.steps_json = json.dumps(steps, ensure_ascii=False)
-            recipe.steps_source = STEPS_SOURCE_LLM
-            db.commit()
+            doc = for_dish(dish, recipe.name)
+            if missing_mains(doc):
+                raise ValueError("步骤和主料不一致")
+            record(db, recipe, recipe.revision, "backfill", doc)
             stats["updated"] += 1
             consecutive = 0
             logger.info(
@@ -154,6 +156,8 @@ def backfill_steps_via_scrape(
                 Recipe.steps_source == STEPS_SOURCE_LLM,
             ),
             Recipe.source_url.like("%xiachufang.com%"),
+            Recipe.catalog_state == "standard",
+            Recipe.revision == 0,
         )
         .order_by(Recipe.made_count.desc())
     )

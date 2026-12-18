@@ -71,7 +71,7 @@ def test_metadata_changes_do_not_renew_expired_observation(db):
     assert as_utc(old.observed_at) == NOW - timedelta(hours=80)
 
 
-def test_alias_endpoint_preserves_unknown_and_expired_observations(client, db):
+def test_alias_endpoint_preserves_unknown_and_expired_observations(owner_client, db):
     """Exercise the real write path, not a test-side assignment of canonical_name."""
     old_time = NOW - timedelta(days=60)
     unknown = trend(db, "未知川式火锅", 60 * 24, heat_score=100, post_count=90000)
@@ -87,13 +87,13 @@ def test_alias_endpoint_preserves_unknown_and_expired_observations(client, db):
         patch("app.services.llm.complete_text", return_value=reply),
         patch("app.services.trending.utc_now", return_value=NOW),
     ):
-        before = client.get("/api/trending?limit=1").json()
-        response = client.post("/api/admin/merge-aliases")
+        before = owner_client.get("/api/trending?limit=1").json()
+        response = owner_client.post("/api/admin/merge-aliases")
         assert response.status_code == 200
         assert response.json()["aliases_created"] == 2
-        assert client.get("/api/trending?limit=1").json() == before
-        assert client.get("/api/trending?offset=1").json() == {"total": 1, "items": []}
-        raw = client.get("/api/trending?aggregate=false").json()
+        assert owner_client.get("/api/trending?limit=1").json() == before
+        assert owner_client.get("/api/trending?offset=1").json() == {"total": 1, "items": []}
+        raw = owner_client.get("/api/trending?aggregate=false").json()
 
     assert before["total"] == raw["total"] == 1
     assert raw["items"][0]["id"] == fresh.id

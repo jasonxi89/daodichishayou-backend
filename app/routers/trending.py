@@ -2,12 +2,13 @@ import json
 import logging
 from datetime import date, datetime, time, timedelta, timezone
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Query
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import ANTHROPIC_API_KEY
 from app.database import get_db
+from app.owner import authorize
 from app.models import CategoryNote, FoodDigest, FoodTrend, FoodTrendSnapshot
 from app.schemas import (
     AnnotatedCategoriesResponse,
@@ -113,7 +114,7 @@ def get_sources(db: Session = Depends(get_db)):
     return sorted(rows)
 
 
-@router.post("/crawl", response_model=list[CrawlResult])
+@router.post("/crawl", dependencies=[Depends(authorize)], response_model=list[CrawlResult])
 def trigger_crawl(db: Session = Depends(get_db)):
     from app.crawler.scheduler import run_all_crawlers
 
@@ -121,7 +122,7 @@ def trigger_crawl(db: Session = Depends(get_db)):
     return results
 
 
-@router.post("/import", response_model=list[FoodTrendOut])
+@router.post("/import", dependencies=[Depends(authorize)], response_model=list[FoodTrendOut])
 def import_data(
     items: list[FoodTrendImport],
     db: Session = Depends(get_db),

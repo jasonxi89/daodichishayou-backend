@@ -1,18 +1,27 @@
 import logging
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.config import RECIPE_SCRAPE_ENABLED
 from app.crawler.scheduler import run_recipe_scrapers
 from app.database import get_db
+from app.owner import authorize
+from app.kitchen.quality import PUBLIC, REVIEWED, problems, document
 from app.models import Recipe
 from app.schemas import CrawlResult, RecipeOut, RecipeSearchResponse
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/recipes", tags=["recipes"])
+
+
+def _view(row: Recipe) -> RecipeOut:
+    card = RecipeOut.model_validate(row)
+    if row.steps_source == "llm":
+        return card.model_copy(update={"rating": None, "made_count": 0, "author": None})
+    return card
 
 
 @router.get("/search", response_model=RecipeSearchResponse)
@@ -34,19 +43,23 @@ def search_recipes(
 
 
 def _search_by_name(db: Session, name: str, limit: int) -> RecipeSearchResponse:
-    """按菜名模糊匹配，按评分+做过数排序。"""
-    stmt = (
-        select(Recipe)
-        .where(Recipe.name.like(f"%{name}%"))
-        .order_by(
-            func.coalesce(Recipe.rating, 0).desc(),
-            Recipe.made_count.desc(),
-        )
-        .limit(limit)
+    """优先准确且完整的做法。保留旧客户端的模糊搜索能力。"""
+    stmt = select(Recipe).where(
+        Recipe.catalog_state.in_(PUBLIC),
+        Recipe.name.contains(name.strip(), autoescape=True),
+    ).order_by(
+        (Recipe.name == name.strip()).desc(),
+        Recipe.catalog_state.in_(REVIEWED).desc(),
+        (Recipe.list_source == "builtin").desc(),
+        func.coalesce(Recipe.rating, 0).desc(), Recipe.made_count.desc(), Recipe.id,
     )
-    recipes = db.execute(stmt).scalars().all()
-    items = [RecipeOut.model_validate(r) for r in recipes]
-    return RecipeSearchResponse(total=len(items), items=items)
+    ready, incomplete = [], []
+    for row in db.scalars(stmt):
+        (incomplete if problems(document(row)) else ready).append(row)
+        if len(ready) == limit:
+            break
+    results = [_view(r) for r in (ready + incomplete)[:limit]]
+    return RecipeSearchResponse(total=len(results), items=results)
 
 
 def _search_by_ingredients(
@@ -62,7 +75,7 @@ def _search_by_ingredients(
     # Build match count expression: count how many ingredients match
     match_cases = [
         func.iif(
-            Recipe.ingredients_text.like(f"%{ing}%"), 1, 0
+            Recipe.ingredients_text.contains(ing, autoescape=True), 1, 0
         )
         for ing in ingredient_list
     ]
@@ -70,12 +83,12 @@ def _search_by_ingredients(
 
     # Filter: at least one ingredient matches
     conditions = [
-        Recipe.ingredients_text.like(f"%{ing}%")
+        Recipe.ingredients_text.contains(ing, autoescape=True)
         for ing in ingredient_list
     ]
     stmt = (
         select(Recipe, match_count.label("match_count"))
-        .where(or_(*conditions))
+        .where(Recipe.catalog_state.in_(PUBLIC), or_(*conditions))
         .order_by(
             match_count.desc(),
             func.coalesce(Recipe.rating, 0).desc(),
@@ -86,7 +99,7 @@ def _search_by_ingredients(
 
     rows = db.execute(stmt).all()
     total = len(rows)
-    items = [RecipeOut.model_validate(row[0]) for row in rows]
+    items = [_view(row[0]) for row in rows]
 
     return RecipeSearchResponse(total=total, items=items)
 
@@ -100,7 +113,7 @@ def list_recipes(
     db: Session = Depends(get_db),
 ):
     """浏览/筛选菜谱列表。"""
-    stmt = select(Recipe)
+    stmt = select(Recipe).where(Recipe.catalog_state.in_(PUBLIC))
 
     if category:
         stmt = stmt.where(Recipe.category == category)
@@ -116,14 +129,15 @@ def list_recipes(
     ).offset(offset).limit(limit)
 
     recipes = db.execute(stmt).scalars().all()
-    items = [RecipeOut.model_validate(r) for r in recipes]
+    items = [_view(r) for r in recipes]
 
     return RecipeSearchResponse(total=total, items=items)
 
 
 @router.post("/scrape", response_model=list[CrawlResult])
-def trigger_recipe_scrape(db: Session = Depends(get_db)):
+def trigger_recipe_scrape(db: Session = Depends(get_db), authorization: str = Header("")):
     """手动触发菜谱爬取；默认禁用，需显式授权后开启。"""
     if not RECIPE_SCRAPE_ENABLED:
         raise HTTPException(status_code=403, detail="Recipe scraping is disabled")
+    authorize(authorization)
     return run_recipe_scrapers(db)
