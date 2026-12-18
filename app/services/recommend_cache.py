@@ -10,6 +10,7 @@ from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.orm import Session
 
+from app.kitchen.matching import managed_names
 from app.models import RecommendCache
 from app.schemas import IngredientRecommendResponse
 
@@ -63,7 +64,11 @@ def get_cached_recommendation(
         return None
 
     try:
-        return IngredientRecommendResponse.model_validate_json(cached.payload)
+        result = IngredientRecommendResponse.model_validate_json(cached.payload)
+        protected = managed_names(db)
+        if protected:
+            result.dishes = [dish for dish in result.dishes if dish.name not in protected]
+        return result if result.dishes else None
     except ValueError:
         logger.warning("Ignoring invalid recommend cache payload: %s", cache_key)
         return None

@@ -1,4 +1,5 @@
 import os
+import secrets
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -8,7 +9,8 @@ _test_data = TemporaryDirectory(prefix="ddcsy-tests-")
 os.environ["DATABASE_URL"] = f"sqlite:///{Path(_test_data.name) / 'food_trends.db'}"
 
 # 测试不依赖本机环境：配置在导入 app 时读取，所以先清掉 Claude 相关环境变量
-for _name in ("ANTHROPIC_API_KEY", "CLAUDE_MODEL", "CLAUDE_FAST_MODEL", "CLAUDE_EFFORT"):
+for _name in ("ANTHROPIC_API_KEY", "CLAUDE_MODEL", "CLAUDE_FAST_MODEL", "CLAUDE_EFFORT",
+              "KITCHEN_ADMIN_TOKEN", "KITCHEN_AI_DAILY_LIMIT", "KITCHEN_DAILY_DRAFTS", "KITCHEN_PHOTOS"):
     os.environ.pop(_name, None)
 
 import pytest  # noqa: E402
@@ -91,6 +93,14 @@ def client(db):
     with TestClient(app, raise_server_exceptions=False) as c:
         yield c
     app.dependency_overrides.clear()
+
+
+@pytest.fixture
+def owner_client(client, monkeypatch):
+    token = secrets.token_urlsafe(32)
+    monkeypatch.setenv("KITCHEN_ADMIN_TOKEN", token)
+    client.headers["Authorization"] = "Bearer " + token
+    return client
 
 
 @pytest.fixture

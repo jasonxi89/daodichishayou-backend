@@ -277,6 +277,9 @@ class RecipeOut(BaseModel):
     ingredients_text: str | None = None
     steps_json: str | None = None
     category: str | None = None
+    steps_source: str | None = None
+    catalog_state: str = "standard"
+    revision: int = 0
     updated_at: datetime
 
     model_config = {"from_attributes": True}

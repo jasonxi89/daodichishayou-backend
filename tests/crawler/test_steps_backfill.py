@@ -4,7 +4,6 @@
 """
 import json
 
-import pytest
 
 from app.models import Recipe
 from app.schemas import RecommendedDish
@@ -60,19 +59,21 @@ EMPTY_HTML = "<html><body>nothing here</body></html>"
 # --- LLM 补写 ---
 
 
-def test_llm_backfill_fills_null_steps_and_marks_source(db):
+def test_llm_backfill_stages_draft_without_overwriting_live_recipe(db):
     from app.crawler.steps_backfill import backfill_steps_via_llm
 
-    target = _add_recipe(db, "菜A", "https://x/1/")
+    target = _add_recipe(db, "番茄炒蛋", "https://x/1/")
     stats = backfill_steps_via_llm(
         db, generate=lambda name, ings: _fake_dish(), sleep_seconds=0
     )
 
     db.refresh(target)
     assert stats["updated"] == 1
-    steps = json.loads(target.steps_json)
-    assert [s["text"] for s in steps] == ["打蛋", "炒番茄", "混合出锅"]
-    assert target.steps_source == "llm"
+    from app.kitchen.library import edition
+    assert target.steps_json is None and target.steps_source is None
+    draft = edition(db, target, target.draft_revision)["document"]
+    assert draft["steps"] == ["打蛋", "炒番茄", "混合出锅"]
+    assert draft["source"] == "llm"
 
 
 def test_llm_backfill_never_touches_existing_steps(db):
@@ -105,10 +106,10 @@ def test_llm_backfill_is_resumable(db):
     _add_recipe(db, "菜D", "https://x/4/")
 
     first = backfill_steps_via_llm(
-        db, generate=lambda n, i: _fake_dish(), sleep_seconds=0
+        db, generate=lambda n, i: _fake_dish().model_copy(update={"name": n}), sleep_seconds=0
     )
     second = backfill_steps_via_llm(
-        db, generate=lambda n, i: _fake_dish(), sleep_seconds=0
+        db, generate=lambda n, i: _fake_dish().model_copy(update={"name": n}), sleep_seconds=0
     )
     assert first["updated"] == 2
     assert second["processed"] == 0
@@ -259,7 +260,7 @@ def test_ingredient_names_fall_back_to_text_when_json_invalid(db):
     assert _recipe_ingredient_names(empty) == []
 
 
-def test_llm_backfill_default_generate_calls_progressive(db, monkeypatch):
+def test_llm_backfill_rejects_wrong_dish_from_progressive(db, monkeypatch):
     from app.crawler import steps_backfill
 
     target = _add_recipe(db, "M1", "https://x/m1/")
@@ -269,8 +270,10 @@ def test_llm_backfill_default_generate_calls_progressive(db, monkeypatch):
     )
     stats = steps_backfill.backfill_steps_via_llm(db, sleep_seconds=0)
     db.refresh(target)
-    assert stats["updated"] == 1
-    assert target.steps_source == "llm"
+    assert stats["updated"] == 0
+    assert target.steps_source is None and target.steps_json is None
+    assert target.draft_revision is None
+    assert stats["failed"] == 1
 
 
 def test_llm_backfill_respects_limit(db):
@@ -309,7 +312,7 @@ def test_llm_backfill_sleeps_between_rows(db, monkeypatch):
     )
     _add_recipe(db, "P1", "https://x/p1/")
     steps_backfill.backfill_steps_via_llm(
-        db, generate=lambda n, i: _fake_dish(), sleep_seconds=0.5
+        db, generate=lambda n, i: _fake_dish().model_copy(update={"name": n}), sleep_seconds=0.5
     )
     assert slept == [0.5]
 

@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.config import AI_CORE_RULES, ANTHROPIC_API_KEY
 from app.database import get_db
+from app.owner import authorize
 from app.models import FoodAlias, FoodTrend
 from app.services import llm
 
@@ -33,7 +34,7 @@ _MERGE_SYSTEM_PROMPT = f"""{AI_CORE_RULES}
 """
 
 
-@router.post("/merge-aliases")
+@router.post("/merge-aliases", dependencies=[Depends(authorize)])
 def merge_aliases(db: Session = Depends(get_db)) -> dict:
     """扫描 food_trends 里所有 food_name，用 AI 生成 alias → canonical 映射。"""
     if not ANTHROPIC_API_KEY:

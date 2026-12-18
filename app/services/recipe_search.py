@@ -7,6 +7,7 @@ from typing import Any
 from sqlalchemy import Select, func, or_, select
 from sqlalchemy.orm import Session
 
+from app.kitchen.quality import PUBLIC, document, problems
 from app.models import Recipe
 from app.schemas import RecommendedDish
 
@@ -54,6 +55,8 @@ def _parse_steps(raw_value: str | None) -> list[str]:
 
 def recipe_to_dish(recipe: Recipe) -> RecommendedDish:
     """Convert one semantically complete local recipe."""
+    if problems(document(recipe)):
+        raise ValueError("配方包含无效用料或不安全的做法")
     return RecommendedDish(
         name=recipe.name,
         summary="经典家常做法",
@@ -114,6 +117,9 @@ def search_local_recipes(
     ]
     statement = select(Recipe).where(
         or_(*conditions),
+        Recipe.catalog_state.in_(PUBLIC),
+        # Structured rows were already matched against all main ingredients.
+        Recipe.details_json.is_(None),
         Recipe.ingredients_text.isnot(None),
         Recipe.ingredients_json.isnot(None),
         Recipe.steps_json.isnot(None),

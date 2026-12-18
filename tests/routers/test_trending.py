@@ -1,6 +1,3 @@
-import pytest
-
-
 def test_get_trending_empty(client):
     resp = client.get("/api/trending")
     assert resp.status_code == 200
@@ -110,9 +107,9 @@ def test_get_sources(client, sample_trends):
     assert "manual" in sources
 
 
-def test_import_creates_new(client):
+def test_import_creates_new(owner_client):
     payload = [{"food_name": "新菜品", "source": "test", "heat_score": 50, "post_count": 1000, "category": "测试"}]
-    resp = client.post("/api/trending/import", json=payload)
+    resp = owner_client.post("/api/trending/import", json=payload)
     assert resp.status_code == 200
     data = resp.json()
     assert len(data) == 1
@@ -120,37 +117,37 @@ def test_import_creates_new(client):
     assert data[0]["id"] is not None
 
 
-def test_import_upsert_existing(client):
+def test_import_upsert_existing(owner_client):
     # First insert
     payload = [{"food_name": "火锅", "source": "toutiao", "heat_score": 80}]
-    resp1 = client.post("/api/trending/import", json=payload)
+    resp1 = owner_client.post("/api/trending/import", json=payload)
     id1 = resp1.json()[0]["id"]
 
     # Upsert with higher score
     payload2 = [{"food_name": "火锅", "source": "toutiao", "heat_score": 99}]
-    resp2 = client.post("/api/trending/import", json=payload2)
+    resp2 = owner_client.post("/api/trending/import", json=payload2)
     assert resp2.status_code == 200
     data = resp2.json()
     assert data[0]["id"] == id1
     assert data[0]["heat_score"] == 99
 
 
-def test_import_mixed_insert_and_update(client):
+def test_import_mixed_insert_and_update(owner_client):
     # Pre-insert one
-    client.post("/api/trending/import", json=[{"food_name": "火锅", "source": "toutiao", "heat_score": 80}])
+    owner_client.post("/api/trending/import", json=[{"food_name": "火锅", "source": "toutiao", "heat_score": 80}])
     # Now batch with one existing + one new
     payload = [
         {"food_name": "火锅", "source": "toutiao", "heat_score": 95},
         {"food_name": "奶茶", "source": "toutiao", "heat_score": 87},
     ]
-    resp = client.post("/api/trending/import", json=payload)
+    resp = owner_client.post("/api/trending/import", json=payload)
     assert resp.status_code == 200
     assert len(resp.json()) == 2
 
 
-def test_import_preserves_category(client):
+def test_import_preserves_category(owner_client):
     payload = [{"food_name": "蛋糕", "source": "manual", "heat_score": 70, "category": "甜品"}]
-    resp = client.post("/api/trending/import", json=payload)
+    resp = owner_client.post("/api/trending/import", json=payload)
     assert resp.json()[0]["category"] == "甜品"
 
 

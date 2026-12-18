@@ -303,12 +303,12 @@ def test_steps_stream_endpoint_reaches_claude_through_real_sdk(
 
 
 def test_sync_endpoint_reaches_claude_from_worker_thread(
-    api, client, sample_trends, monkeypatch
+    api, owner_client, sample_trends, monkeypatch
 ):
     monkeypatch.setattr("app.routers.admin.ANTHROPIC_API_KEY", "test-key")
     api.body = build_stream_body([json.dumps({"groups": []})])
 
-    response = client.post("/api/admin/merge-aliases")
+    response = owner_client.post("/api/admin/merge-aliases")
 
     assert response.status_code == 200
     assert len(api.requests) == 1

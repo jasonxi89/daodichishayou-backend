@@ -435,6 +435,8 @@ def _save_recipes(db: Session, items: list[RecipeItem]) -> int:
         )
 
         if existing:
+            if existing.revision or existing.catalog_state != "standard":
+                continue
             existing.name = item.name
             existing.rating = item.rating
             existing.made_count = item.made_count
@@ -442,7 +444,9 @@ def _save_recipes(db: Session, items: list[RecipeItem]) -> int:
             existing.author = item.author or existing.author
             existing.ingredients_json = ingredients_json or existing.ingredients_json
             existing.ingredients_text = item.ingredients_text or existing.ingredients_text
-            existing.steps_json = steps_json or existing.steps_json
+            if steps_json:
+                existing.steps_source = "scraped"
+                existing.steps_json = steps_json
             existing.category = item.category or existing.category
             existing.list_source = item.list_source or existing.list_source
             existing.updated_at = datetime.now(timezone.utc)
@@ -458,6 +462,7 @@ def _save_recipes(db: Session, items: list[RecipeItem]) -> int:
                     ingredients_json=ingredients_json,
                     ingredients_text=item.ingredients_text,
                     steps_json=steps_json,
+                    steps_source="scraped" if steps_json else None,
                     category=item.category,
                     list_source=item.list_source,
                 )

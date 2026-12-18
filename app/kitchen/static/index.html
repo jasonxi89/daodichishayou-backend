@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>菜谱管理 · 到底吃啥哟</title>
+<link rel="stylesheet" href="/kitchen/desk.css"><script defer src="/kitchen/desk.js"></script>
+</head>
+<body>
+<header><div><span class="mark">食</span><strong>到底吃啥哟</strong><span>菜谱管理</span></div><button id="exit" hidden>退出</button></header>
+<main>
+<form id="access">
+  <small>仅限管理员使用</small>
+  <h1>打开你的菜谱库</h1>
+  <p>输入服务端配置的管理密钥。关闭页面后需要重新登录。</p>
+  <label>管理密钥<input type="password" required autocomplete="off" id="token"></label>
+  <button class="primary">进入后台</button>
+</form>
+<div id="board" hidden>
+ <div class="head"><h1>菜谱库</h1><button id="reload">刷新</button><button id="create" class="primary">＋ 新菜谱</button></div>
+ <div class="stats" id="stats"></div>
+ <div class="line"><nav><button id="browse">全部菜谱</button><button id="needs">查找与缺口</button><button id="reports">用户反馈</button></nav><select id="days" aria-label="统计时间"><option value="1">今天</option><option value="7" selected>近 7 天</option><option value="30">近 30 天</option><option value="90">近 90 天</option></select></div>
+ <section id="library"><div class="filters">
+  <input id="search" type="search" placeholder="按菜名或编号查找" aria-label="搜索">
+  <select id="filter" aria-label="审核状态">
+   <option value="">全部状态</option><option value="draft">待处理草稿</option><option value="issues">有异常</option>
+   <option value="unverified">未审核</option><option value="amount">缺用量</option><option value="reviewed">已审核</option><option value="premium">精品</option><option value="hidden">已停用</option>
+  </select><span id="found"></span></div><div id="items"></div><div class="pager"><button id="prev">上一页</button><span id="page"></span><button id="next">下一页</button></div>
+ </section>
+ <section id="demand" hidden><p id="policy"></p><div class="columns"><div><h2>未直接命中</h2><div id="misses"></div></div><div><h2>按菜名查找次数</h2><div id="popular"></div></div></div></section>
+ <section id="feedback" hidden><p>仅统计用户主动提交的类型和次数，不收集微信身份。编号为 0 的条目来自未绑定的临时或离线做法。</p><div id="signals"></div></section>
+ <p class="legend">结构通过只检查可读取的食材和步骤。每份配方仍需要核对用量、做法与食品安全。只有亲自复核并试做后，才将它标为精品。</p>
+</div>
+</main>
+<dialog id="editor"><div class="dialog-head"><h2 id="caption"></h2><button id="close" aria-label="关闭">关闭</button></div>
+ <div class="inside">
+  <div id="alerts"></div>
+  <div class="columns">
+   <div><div class="head"><h3>对照版本</h3><select id="versions" aria-label="历史版本"></select></div><div id="original"></div><button id="restore">恢复此发布版</button></div>
+   <form id="doc">
+    <h3 id="draft-label">修改草稿</h3>
+    <label>菜名<input name="name" maxlength="200" required></label>
+    <div class="inline">
+     <label>分类<select name="role"><option>主菜</option><option>配菜</option><option>汤</option><option>主食</option><option>单品</option></select></label>
+     <label>人数<input name="servings" type="number" min="1" max="20"></label>
+     <label>分钟<input name="minutes" type="number" min="1" max="1440"></label>
+    </div>
+    <label>主料（顿号分隔）<input name="main"></label>
+    <label>精确别名（顿号分隔）<input name="aliases"></label>
+    <label>用料和用量（每行一种，用 | 隔开）<textarea name="ingredients" rows="6" placeholder="番茄 | 2个"></textarea></label>
+    <label>步骤（每行一步）<textarea name="steps" rows="7"></textarea></label>
+    <div class="actions"><button class="primary">保存草稿</button><button id="generate" type="button">AI 补全草稿</button><button id="discard" type="button">放弃草稿</button></div>
+   </form>
+  </div>
+  <div id="publish"><p>只发布已保存的版本。请确认菜名、主料、用量、时间和安全性，精品还需确认已亲自试做。</p>
+   <div class="actions"><button class="primary" id="approve">审核并发布</button><button id="feature">已试做，设为精品</button><button class="danger" id="disable">停用</button></div>
+  </div>
+ </div>
+</dialog>
+<div id="notice" role="status" hidden></div>
+</body></html>

@@ -133,10 +133,10 @@ def test_title_extraction_has_no_total_deadline(completion, monkeypatch):
     assert completion.deadlines == [None]
 
 
-def test_alias_merge_has_no_total_deadline(client, sample_trends, completion):
+def test_alias_merge_has_no_total_deadline(owner_client, sample_trends, completion):
     completion.reply = '{"groups": []}'
 
-    response = client.post("/api/admin/merge-aliases")
+    response = owner_client.post("/api/admin/merge-aliases")
 
     assert response.status_code == 200
     assert completion.deadlines == [None]
