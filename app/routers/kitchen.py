@@ -14,6 +14,7 @@ from app import config
 from app.owner import authorize
 from app.database import get_db
 from app.kitchen import library, metrics, assistant
+from app.kitchen.catalog import Catalog
 from app.kitchen.quality import (
     PUBLIC,
     REVIEWED,
@@ -59,20 +60,23 @@ def check_name(name: str):
 def lookup(name: str, db: Session = Depends(get_db)):
     name = check_name(name)
     result = library.resolve(db, name)
-    metrics.count(db, name, result["match"], (result["recipe"] or {}).get("id", 0))
+    if not result.get("disabled"):
+        metrics.observe(
+            db,
+            (result["recipe"] or {}).get("name", name),
+            result["match"],
+            (result["recipe"] or {}).get("id", 0),
+        )
     return result
 
 
 @router.get("/api/library/menu")
 def menu(db: Session = Depends(get_db)):
     # Compact catalog intended for local matching; it contains no author or private data.
-    records, muted = [], []
+    records = []
+    policy = Catalog(db)
     for row in db.scalars(select(Recipe).order_by(Recipe.id)):
-        if row.catalog_state == "hidden":
-            if row.list_source == "builtin":
-                muted.append(row.source_url[8:])
-            continue
-        if row.catalog_state in PUBLIC:
+        if policy.visible(row):
             card = library.public_card(row)
             if card:
                 records.append(
@@ -93,7 +97,7 @@ def menu(db: Session = Depends(get_db)):
     ai = bool(config.ANTHROPIC_API_KEY) and metrics.limit("KITCHEN_AI_DAILY_LIMIT") > 0
     return {
         "items": records,
-        "muted": muted,
+        "muted": list(dict.fromkeys(policy.muted.values())),
         "photos": ai and os.getenv("KITCHEN_PHOTOS") == "1",
         "ai": ai,
     }
@@ -101,7 +105,8 @@ def menu(db: Session = Depends(get_db)):
 
 @router.get("/api/library/item/{item_id}")
 def detail(item_id: int, db: Session = Depends(get_db)):
-    result = library.public_card(library.get_row(db, item_id))
+    row = library.get_row(db, item_id)
+    result = library.public_card(row) if Catalog(db).visible(row) else None
     if not result:
         raise HTTPException(404, "该版本暂不可用")
     return result
@@ -111,6 +116,7 @@ class Signal(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: str
     recipe_id: int = Field(0, ge=0)
+    revision: int | None = Field(None, ge=0)
     kind: Literal["success", "wrong_steps", "wrong_material", "wrong_amount", "unsafe"]
 
 
@@ -119,9 +125,13 @@ def feedback(body: Signal, db: Session = Depends(get_db)):
     name = check_name(body.name)
     if body.recipe_id:
         row = library.get_row(db, body.recipe_id)
-        if row.catalog_state not in PUBLIC or normalize(row.name) != normalize(name):
+        if (
+            not Catalog(db).visible(row)
+            or normalize(row.name) != normalize(name)
+            or (body.revision is not None and body.revision != row.revision)
+        ):
             raise HTTPException(422, "请重新打开菜谱")
-    metrics.count(db, name, body.kind, body.recipe_id)
+    metrics.observe(db, name, body.kind, body.recipe_id)
     return {"ok": True}
 
 
@@ -135,9 +145,16 @@ def suggest(body: QueryName, db: Session = Depends(get_db)):
     found = library.resolve(db, name)
     if found["recipe"]:
         return found["recipe"]
-    if db.scalar(select(Recipe.id).where(Recipe.name == name, Recipe.catalog_state == "hidden")):
+    if found.get("disabled"):
         raise HTTPException(409, "这道菜暂时停用")
-    row = db.scalar(select(Recipe).where(Recipe.name == name, Recipe.draft_revision.is_not(None)))
+    row = next(
+        (
+            r
+            for r in db.scalars(select(Recipe).where(Recipe.draft_revision.is_not(None)))
+            if normalize(r.name) == normalize(name)
+        ),
+        None,
+    )
     if row:
         # Owner edits and rejected drafts are private. Do not expose or overwrite them.
         draft = db.get(RecipeRevision, (row.id, row.draft_revision))
@@ -159,11 +176,12 @@ def summary(row):
     checks = problems(doc)
     return {
         "id": row.id,
-        "name": row.name,
+        "name": doc.name,
         "state": row.catalog_state,
         "rev": row.revision,
         "draft": row.draft_revision,
         "source": doc.source,
+        "aliases": doc.aliases,
         "errors": checks,
         "warnings": missing_mains(doc),
         "missing_amounts": sum(not i.amount for i in doc.ingredients),
@@ -213,6 +231,17 @@ def create(doc: Document, db: Session = Depends(get_db)):
     return editor(db, library.new_draft(db, doc))
 
 
+@owner.post("/generate")
+def create_generated(body: QueryName, db: Session = Depends(get_db)):
+    name = check_name(body.name)
+    if (
+        any(normalize(v) == normalize(name) for v in db.scalars(select(Recipe.name)))
+        or normalize(name) in Catalog(db).managed
+    ):
+        raise HTTPException(409, "请从已有菜谱进入")
+    return editor(db, assistant.generate_for_review(db, name))
+
+
 class Change(BaseModel):
     model_config = ConfigDict(extra="forbid")
     rev: int = Field(ge=0)
@@ -224,6 +253,8 @@ class Change(BaseModel):
 @owner.post("/items/{item_id}")
 def change(item_id: int, body: Change, db: Session = Depends(get_db)):
     row = library.get_row(db, item_id)
+    if body.action == "discard" and row.catalog_state == "draft":
+        return library.discard_new(db, row, body.rev)
     if body.action == "generate":
         if row.revision != body.rev:
             raise HTTPException(409, "请刷新菜谱")

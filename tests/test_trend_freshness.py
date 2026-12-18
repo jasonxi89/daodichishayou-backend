@@ -147,7 +147,7 @@ def test_candidate_promotion_cannot_refresh_old_or_manual_evidence(db):
     trend(db, "陈旧证据", 80, heat_score=100)
     trend(db, "人工种子", source="manual", heat_score=100)
     trend(db, "有效证据", 47, heat_score=80)
-    db.add_all([AIDiscoveredFood(food_name=name) for name in ["陈旧证据", "人工种子", "有效证据"]])
+    db.add_all([AIDiscoveredFood(food_name=name, baidu_observed_at=NOW - timedelta(hours=47)) for name in ["陈旧证据", "人工种子", "有效证据"]])
     db.commit()
     with patch("app.crawler.scheduler.utc_now", return_value=NOW):
         _promote_candidates(db)

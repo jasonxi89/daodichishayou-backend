@@ -3,6 +3,8 @@ from contextlib import asynccontextmanager
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
+from sqlalchemy.exc import OperationalError
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import (
@@ -139,6 +141,15 @@ app.include_router(recipe.router)
 app.include_router(admin.router)
 app.include_router(kitchen.router)
 app.include_router(rooms.router)
+
+
+@app.exception_handler(OperationalError)
+async def database_busy(request, exc):
+    # A SQLite read transaction upgraded during another writer can fail immediately.
+    if "locked" not in str(exc.orig).lower() and "busy" not in str(exc.orig).lower():
+        raise exc
+    return JSONResponse(status_code=409 if request.method != "GET" else 503,
+                        content={"detail":"数据正在更新，请刷新后重试"})
 
 
 @app.middleware("http")

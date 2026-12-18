@@ -5,7 +5,7 @@ import re
 import unicodedata
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, ValidationError
 
 from app.models import Recipe
 from app.schemas import RecommendedDish
@@ -16,11 +16,11 @@ SOURCES = Literal["original", "scraped", "llm", "unknown", "editor", "builtin"]
 
 
 def normalize(name: str) -> str:
-    return "".join(unicodedata.normalize("NFKC", name).casefold().split())
+    return "".join(unicodedata.normalize("NFKC", name or "").casefold().split())
 
 
 def clean(value: str) -> str:
-    return " ".join(value.split())
+    return " ".join((value or "").split())
 
 
 def parse(raw, default):
@@ -70,19 +70,26 @@ def document(row: Recipe) -> Document:
     raw = parse(row.steps_json, [])
     steps = [s.get("text") if isinstance(s, dict) else s for s in raw] if isinstance(raw, list) else []
     meta = parse(row.details_json, {})
-    return Document(
+    common = dict(
         name=clean(row.name)[:200] or "未命名",
         ingredients=ingredients[:80],
         steps=[clean(s)[:800] for s in steps if isinstance(s, str) and s.strip()][:60],
         source=row.steps_source
         if row.steps_source in ("llm", "scraped", "builtin", "editor", "original")
         else "unknown",
-        **{
-            k: meta[k]
-            for k in ("main", "aliases", "minutes", "servings", "role")
-            if isinstance(meta, dict) and k in meta
-        },
     )
+    extras = {
+        k: meta[k]
+        for k in ("main", "aliases", "minutes", "servings", "role")
+        if isinstance(meta, dict) and k in meta
+    }
+    try:
+        return Document(**common, **extras)
+    except ValidationError as err:
+        # Older imports can contain malformed optional metadata. Keep valid fields editable.
+        for issue in err.errors():
+            extras.pop(issue["loc"][0], None)
+        return Document(**common, **extras)
 
 
 INVALID = re.compile(
@@ -95,8 +102,8 @@ DANGER = re.compile(
     r"油烧至冒烟|生拌(四季豆|豆角)|野生蘑菇|河豚|发芽土豆|生鸡肉刺身|新鲜黄花菜直接|生腌(虾|蟹)"
 )
 MAIN_GROUPS = {
-    "鸡肉": ("鸡肉", "鸡腿", "鸡胸", "鸡块", "鸡翅", "鸡丁", "整鸡", "鸡柳"),
-    "牛肉": ("牛肉", "牛腩", "牛排", "牛腱", "肥牛", "牛里脊"),
+    "鸡肉": ("鸡肉", "鸡腿", "鸡胸", "鸡块", "鸡翅", "鸡丁", "整鸡", "鸡柳", "鸡排", "鸡全翅"),
+    "牛肉": ("牛肉", "牛腩", "牛排", "牛腱", "肥牛", "牛里脊", "牛肋条", "牛尾", "牛腱子"),
     "鸡蛋": ("鸡蛋", "全蛋", "蛋液", "蛋清", "蛋黄", "蛋白", "土鸡蛋"),
     "花生": ("花生",),
     "虾仁": ("虾",),
@@ -106,13 +113,30 @@ MAIN_GROUPS = {
     "杏仁": ("杏仁", "巴旦木"),
     "番茄": ("番茄", "西红柿"),
     "黄瓜": ("黄瓜", "青瓜"),
-    "猪肉": ("猪肉", "里脊", "五花", "猪里脊", "肉馅", "肉末", "猪绞肉", "瘦肉", "肉丝"),
+    "猪肉": (
+        "猪肉",
+        "里脊",
+        "五花",
+        "猪里脊",
+        "肉馅",
+        "肉末",
+        "猪绞肉",
+        "瘦肉",
+        "肉丝",
+        "梅花肉",
+        "前腿肉",
+        "排骨",
+        "后腿肉",
+        "猪肩",
+    ),
 }
 
 
 def missing_mains(doc: Document) -> list[str]:
-    body = " ".join([doc.name, *doc.steps])
-    names = " ".join(i.name for i in doc.ingredients)
+    body = " ".join([doc.name, *(_CAUTION.sub("", step) for step in doc.steps)])
+    compounds = r"花生油|花生酱|番茄酱|豆腐乳|鸡肉粉|牛肉粉调味料|杏仁油"
+    body = re.sub(compounds, "", body)
+    names = re.sub(compounds, "", " ".join(i.name for i in doc.ingredients))
     return [
         label
         for label, words in MAIN_GROUPS.items()
@@ -120,8 +144,25 @@ def missing_mains(doc: Document) -> list[str]:
     ]
 
 
+# Remove only the specifically negated phrase. A warning must not mask a later instruction.
+_CAUTION = re.compile(
+    r"(?:不要|不可|切忌|避免|禁止|严禁|勿用|勿食|不能|勿|不得|不宜|切勿)"
+    r"(?:将|把|让|食用|使用)?(?:油烧至冒烟|发芽土豆|野生蘑菇|生吃|半生|生食|生拌|三分熟|五分熟|生腌)"
+)
+_RAW = re.compile(r"鸡胸|鸡腿|鸡肉|鸡翅|整鸡|猪肉|肉馅|肉末|五花肉|猪里脊|排骨|肉丝|梅花肉|前腿肉")
+_COOKED = re.compile(
+    r"熟透|全熟|熟制|彻底煮熟|完全熟|[烧烤炒煎煮蒸炸焖炖卤煨烫]熟|中心温度[^。，]{0,15}(?:7[1-9]|[89]\d)"
+)
+
+
+def raw_meat(name):
+    return _RAW.search(name) and not re.search(r"熟制|熟[鸡猪牛]|肉松|鸡肉肠|午餐肉|熟卤", name)
+
+
 def problems(doc: Document, *, strict: bool = False) -> list[str]:
     issues = []
+    if doc.name == "未命名":
+        issues.append("缺菜名")
     if not doc.ingredients:
         issues.append("缺用料")
     if not doc.steps:
@@ -129,7 +170,9 @@ def problems(doc: Document, *, strict: bool = False) -> list[str]:
     values = [i.name for i in doc.ingredients] + doc.steps
     if any(not re.search(r"[一-鿿A-Za-z]", v) or INVALID.match(v) for v in values):
         issues.append("含占位符")
-    if DANGER.search(" ".join([doc.name, *values])):
+    if any(DANGER.search(v) for v in [doc.name, *(i.name for i in doc.ingredients)]) or any(
+        DANGER.search(_CAUTION.sub("", step)) for step in doc.steps
+    ):
         issues.append("有高风险食材或未熟做法，需修改")
     if any(re.match(r"^(?:[-−负]|0+(?:\.0+)?(?:\s*[^.\d]|$))", i.amount) for i in doc.ingredients):
         issues.append("用量应为正数")
@@ -141,13 +184,13 @@ def problems(doc: Document, *, strict: bool = False) -> list[str]:
         absent = missing_mains(doc)
         if absent:
             issues.append("菜名或步骤提到未列的主料：" + "、".join(absent))
-        if any(re.search(r"(?:\d{4,}\s*(?:克|g)|\d{3,}\s*勺)", i.amount) for i in doc.ingredients):
-            issues.append("用量过大，请按家用份量核对")
+        for ingredient in doc.ingredients:
+            match = re.match(r"(\d+(?:\.\d+)?)\s*(克|g|勺)", ingredient.amount, re.I)
+            if match and float(match[1]) / (doc.servings or 1) >= (100 if match[2] == "勺" else 1000):
+                issues.append("用量过大，请按家用份量核对")
+                break
         text = " ".join(doc.steps)
-        if any(
-            any(w in i.name for w in ("鸡胸", "鸡腿", "鸡肉", "猪肉", "肉馅", "肉末", "牛肉末"))
-            for i in doc.ingredients
-        ) and not re.search(r"熟透|全熟|中心温度|彻底煮熟|完全熟|炒熟|煮熟|蒸熟", text):
+        if any(raw_meat(i.name) for i in doc.ingredients) and not _COOKED.search(text):
             issues.append("需写明熟透要求")
     return issues
 
@@ -157,7 +200,9 @@ def for_dish(dish: RecommendedDish, expected: str) -> Document:
         raise ValueError("生成菜名与目标不符")
     lines = []
     for value in dish.ingredients:
-        parts = value.rsplit(" ", 1)
+        parts = value.strip().split(None, 1)
+        if not parts:
+            raise ValueError("缺用料")
         lines.append(Ingredient(name=parts[0], amount=parts[1] if len(parts) == 2 else ""))
     doc = Document(name=expected, steps=dish.steps, ingredients=lines, source="llm")
     errors = problems(doc)

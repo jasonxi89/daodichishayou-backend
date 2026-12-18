@@ -147,8 +147,8 @@ def test_draft_cannot_pass_unsafe_or_incomplete_content(admin):
     candidate = post(admin, original, "draft", document={**VALID, "servings": None}).json()
     assert post(admin, candidate, "feature").status_code == 422
     rejected = post(admin, candidate, "discard").json()
-    assert rejected["draft"] is None and rejected["state"] == "draft"
-    assert post(admin, rejected, "approve").status_code == 422
+    assert rejected["deleted"]
+    assert admin.get(ROOT + "/" + str(rejected["id"])).status_code == 404
     d = Document(**{**VALID, "steps": ["加入花生。", "出锅。"]})
     assert problems(d, strict=True)
     assert problems(
@@ -256,7 +256,12 @@ def test_feature_flags_and_limits(client, monkeypatch):
     monkeypatch.setattr(config, "ANTHROPIC_API_KEY", "test")
     monkeypatch.setenv("KITCHEN_AI_DAILY_LIMIT", "0")
     assert client.post(LIB + "/suggest", json={"name": "馒头"}).status_code == 503
-    image = {"jpeg": base64.b64encode(b"\xff\xd8\xffdemo\xff\xd9").decode()}
+    import io
+    from PIL import Image
+
+    encoded = io.BytesIO()
+    Image.new("RGB", (12, 12)).save(encoded, "JPEG")
+    image = {"jpeg": base64.b64encode(encoded.getvalue()).decode()}
     monkeypatch.setenv("KITCHEN_PHOTOS", "0")
     assert client.post(LIB + "/photo", json=image).status_code == 503
     monkeypatch.setenv("KITCHEN_PHOTOS", "1")

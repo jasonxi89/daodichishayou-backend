@@ -8,6 +8,7 @@ from app.config import RECIPE_SCRAPE_ENABLED
 from app.crawler.scheduler import run_recipe_scrapers
 from app.database import get_db
 from app.owner import authorize
+from app.kitchen.catalog import Catalog
 from app.kitchen.quality import PUBLIC, REVIEWED, problems, document
 from app.models import Recipe
 from app.schemas import CrawlResult, RecipeOut, RecipeSearchResponse
@@ -45,7 +46,7 @@ def search_recipes(
 def _search_by_name(db: Session, name: str, limit: int) -> RecipeSearchResponse:
     """优先准确且完整的做法。保留旧客户端的模糊搜索能力。"""
     stmt = select(Recipe).where(
-        Recipe.catalog_state.in_(PUBLIC),
+        Recipe.catalog_state.in_(PUBLIC), Catalog(db).legacy_filter(db),
         Recipe.name.contains(name.strip(), autoescape=True),
     ).order_by(
         (Recipe.name == name.strip()).desc(),
@@ -88,7 +89,7 @@ def _search_by_ingredients(
     ]
     stmt = (
         select(Recipe, match_count.label("match_count"))
-        .where(Recipe.catalog_state.in_(PUBLIC), or_(*conditions))
+        .where(Recipe.catalog_state.in_(PUBLIC), Catalog(db).legacy_filter(db), or_(*conditions))
         .order_by(
             match_count.desc(),
             func.coalesce(Recipe.rating, 0).desc(),
@@ -113,7 +114,7 @@ def list_recipes(
     db: Session = Depends(get_db),
 ):
     """浏览/筛选菜谱列表。"""
-    stmt = select(Recipe).where(Recipe.catalog_state.in_(PUBLIC))
+    stmt = select(Recipe).where(Recipe.catalog_state.in_(PUBLIC), Catalog(db).legacy_filter(db))
 
     if category:
         stmt = stmt.where(Recipe.category == category)
