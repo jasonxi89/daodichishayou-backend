@@ -245,6 +245,7 @@ class FoodDigestOut(BaseModel):
     top_foods: list[str]
     recommendation: str | None = None
     updated_at: datetime
+    valid_until: datetime | None = None
 
     model_config = {"from_attributes": True}
 
@@ -255,6 +256,7 @@ class FoodTrendSnapshotOut(BaseModel):
     source: str
     category: str | None = None
     snapshot_date: datetime
+    observed_at: datetime | None = None
 
     model_config = {"from_attributes": True}
 

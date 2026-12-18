@@ -25,6 +25,10 @@ class FoodTrend(Base):
     )
     trend_type: Mapped[str | None] = mapped_column(String(20), nullable=True)
     trend_context: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    # Only ingestion renews this value; alias/metadata edits only change updated_at.
+    observed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=True
+    )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, onupdate=_utcnow
     )
@@ -100,6 +104,8 @@ class FoodDigest(Base):
     summary: Mapped[str] = mapped_column(Text)
     top_foods: Mapped[str] = mapped_column(Text)  # JSON array
     recommendation: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # NULL marks legacy free-form digests; they remain accessible as archives.
+    valid_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow
     )
@@ -118,6 +124,8 @@ class FoodTrendSnapshot(Base):
     heat_score: Mapped[int] = mapped_column(Integer, default=0)
     source: Mapped[str] = mapped_column(String(50))
     category: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    # NULL for historical snapshots whose underlying observation was not recorded.
+    observed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow
     )

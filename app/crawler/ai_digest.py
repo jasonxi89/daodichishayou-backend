@@ -1,110 +1,115 @@
-"""AI 美食趋势快报 — 每次爬虫后生成当日美食趋势总结。"""
+"""Daily food digest: the model selects foods; observed data supplies the facts."""
 
 import json
 import logging
-from datetime import date, datetime, timezone
+from datetime import datetime
 
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.config import AI_CORE_RULES, ANTHROPIC_API_KEY
-from app.models import FoodDigest, FoodTrend
+from app.config import ANTHROPIC_API_KEY, LLM_TIMEOUT_SECONDS
+from app.models import FoodDigest
+from app.schemas import FoodTrendOut
 from app.services import llm
+from app.services.trending import (
+    BUSINESS_TIMEZONE,
+    TREND_MAX_AGE,
+    as_utc,
+    business_day_bounds,
+    business_day_start,
+    get_trending_page,
+    utc_now,
+)
 
 logger = logging.getLogger(__name__)
 
-_SYSTEM_PROMPT = f"""{AI_CORE_RULES}
+_SYSTEM_PROMPT = """从近 48 小时的美食热榜里选出 1 到 3 个不同的菜名，兼顾不同口味。
+仅使用输入中的 name，原样返回。只输出 JSON，例如 {"food_names":["火锅"]}。
+输入只有一段时间的观测。不要推测涨跌、天气或流行原因，不要生成摘要。"""
 
-你是一位美食趋势分析师。根据今日各平台热搜美食数据，生成一份简洁的美食趋势快报。
 
-数据说明：每条记录带 trend_type 和 trend_context 标注。
-- type=event: 事件/综艺/直播带火，context 是关联事件（引用可让叙事更生动）
-- type=seasonal: 季节相关，context 是节气/季节关联
-- type=evergreen: 长青品类，无需特殊归因
-- type=meme: 网络梗/社交话题
-- type=None 或 context=None: 未标注，按常识解读
+class _DigestSelection(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    food_names: list[str] = Field(min_length=1, max_length=3)
 
-要求：
-1. 总结当前最火的 3-5 种美食，结合 trend_context 说明"为什么火"（而非仅列热度数字）
-2. 发现趋势变化：哪些食物在上升、哪些在下降
-3. 给出一句话"今日推荐"，适合当天吃的食物建议
-4. 风格轻松有趣，适合年轻人阅读，100-200 字即可
-5. 只分析提供的数据，不要编造数据中没有的食物
 
-返回格式（纯 JSON，无 markdown）：
-{{"summary": "趋势快报正文", "top_foods": ["食物1", "食物2", "食物3"], "recommendation": "今日推荐一句话"}}"""
+def _select_foods(items: list[FoodTrendOut], now: datetime, valid_until: datetime) -> list[str]:
+    names = [item.canonical_name or item.food_name for item in items]
+    fallback = names[:1]
+    if not ANTHROPIC_API_KEY:
+        return fallback
+    remaining = (valid_until - utc_now()).total_seconds() - 1
+    if remaining <= 0:
+        return fallback
+
+    evidence = {
+        "as_of": as_utc(now).astimezone(BUSINESS_TIMEZONE).isoformat(),
+        "timezone": "Asia/Shanghai",
+        "window_hours": 48,
+        "historical_comparison": None,
+        "foods": [
+            {"name": name, "heat_score": item.heat_score, "category": item.category,
+             "observed_at": as_utc(item.updated_at).isoformat(), "sources": item.sources}
+            for name, item in zip(names, items)
+        ],
+    }
+    try:
+        raw = llm.complete_text(
+            _SYSTEM_PROMPT,
+            json.dumps(evidence, ensure_ascii=False),
+            single_attempt_timeout=min(LLM_TIMEOUT_SECONDS, remaining),
+        )
+        selected = _DigestSelection.model_validate(llm.parse_json_object(raw)).food_names
+        if len(set(selected)) != len(selected) or not set(selected).issubset(names):
+            raise ValueError("选菜含重复项或热榜以外的菜名")
+        return selected
+    # An SDK transport or close failure must not suppress verified ranking data.
+    except (llm.LLMError, ValueError, OSError, RuntimeError) as exc:
+        logger.warning("快报选菜不可用，使用热榜首项 (%s)", type(exc).__name__)
+        return fallback
 
 
 def generate_daily_digest(db: Session) -> FoodDigest | None:
-    """基于当前热度数据生成今日美食趋势快报。"""
-    if not ANTHROPIC_API_KEY:
-        logger.warning("未配置 ANTHROPIC_API_KEY，跳过趋势总结")
+    """Build a bounded, factual digest without reusing unverified snapshots/text."""
+    now = utc_now()
+    today = business_day_start(now)
+    items = get_trending_page(db, limit=30, now=now).items
+    if not items:
+        logger.info("没有有效观测，跳过当日快报")
         return None
 
-    # 查询当前热度 Top 30
-    top_items = (
-        db.execute(
-            select(FoodTrend)
-            .order_by(FoodTrend.heat_score.desc())
-            .limit(30)
-        )
-        .scalars()
-        .all()
-    )
+    top_items = items[:5]
+    _, midnight = business_day_bounds(now)
+    fallback_expiry = min(midnight, min(as_utc(item.updated_at) + TREND_MAX_AGE for item in top_items))
+    picks = _select_foods(items, now, fallback_expiry)
+    shown = top_items + [item for item in items[5:] if (item.canonical_name or item.food_name) in picks]
+    valid_until = min(midnight, min(as_utc(item.updated_at) + TREND_MAX_AGE for item in shown))
+    # A slow model may cross midnight or the observation cutoff.
+    checked_at = utc_now()
+    if valid_until <= checked_at:
+        # An optional recommendation may have expired while the actual top five
+        # are still usable. Keep the factual digest with its first-item fallback.
+        picks = [top_items[0].canonical_name or top_items[0].food_name]
+        valid_until = fallback_expiry
+        if valid_until <= checked_at:
+            return None
 
-    if not top_items:
-        logger.info("没有热度数据，跳过趋势总结")
-        return None
+    top_foods = [item.canonical_name or item.food_name for item in top_items]
+    scores = "、".join(f"{name}（{item.heat_score}）" for name, item in zip(top_foods, top_items))
+    recommendation = f"这顿可以试试{'、'.join(picks)}。"
+    stamp = as_utc(now).astimezone(BUSINESS_TIMEZONE).strftime("%m月%d日%H:%M")
+    summary = f"近 48 小时热度靠前的有{scores}。{recommendation}（截至北京时间{stamp}）"
 
-    # 构建数据摘要给 AI
-    data_lines = []
-    for item in top_items:
-        type_str = f" type:{item.trend_type}" if item.trend_type else " type:None"
-        ctx_str = f" context:{item.trend_context}" if item.trend_context else ""
-        data_lines.append(
-            f"- {item.food_name}（{item.category or '未分类'}）"
-            f" 热度:{item.heat_score} 来源:{item.source}{type_str}{ctx_str}"
-        )
-    data_text = "\n".join(data_lines)
-
-    user_prompt = (
-        f"以下是今日各平台美食热度数据：\n\n{data_text}\n\n请生成今日美食趋势快报。"
-    )
-    try:
-        data = llm.parse_json_object(llm.complete_text(_SYSTEM_PROMPT, user_prompt))
-    except llm.LLMError:
-        logger.error("AI 趋势总结调用失败", exc_info=True)
-        return None
-    except json.JSONDecodeError:
-        logger.error("AI 趋势总结 JSON 解析失败", exc_info=True)
-        return None
-
-    today = datetime.combine(date.today(), datetime.min.time())
-    summary = data.get("summary", "")
-    top_foods = data.get("top_foods", [])
-    recommendation = data.get("recommendation", "")
-
-    # Upsert: 同一天只保留最新一条
-    existing = db.execute(
-        select(FoodDigest).where(FoodDigest.digest_date == today)
-    ).scalar_one_or_none()
-
-    if existing:
-        existing.summary = summary
-        existing.top_foods = json.dumps(top_foods, ensure_ascii=False)
-        existing.recommendation = recommendation
-        existing.updated_at = datetime.now(timezone.utc)
-        digest = existing
-    else:
-        digest = FoodDigest(
-            digest_date=today,
-            summary=summary,
-            top_foods=json.dumps(top_foods, ensure_ascii=False),
-            recommendation=recommendation,
-        )
+    digest = db.scalar(select(FoodDigest).where(FoodDigest.digest_date == today))
+    if digest is None:
+        digest = FoodDigest(digest_date=today)
         db.add(digest)
-
+    digest.summary = summary
+    digest.top_foods = json.dumps(top_foods, ensure_ascii=False)
+    digest.recommendation = recommendation
+    digest.valid_until = valid_until
+    digest.updated_at = utc_now()
     db.commit()
     db.refresh(digest)
-    logger.info("今日美食趋势快报已生成: %s", today)
     return digest
