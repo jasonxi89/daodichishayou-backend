@@ -247,3 +247,36 @@ def test_recommend_cache_is_bypassed_for_custom_requests(
 
     assert response.status_code == 200
     mock_complete.assert_called_once()
+
+
+def test_trimmed_ai_answer_is_not_cached(client, db, monkeypatch):
+    from app.models import RecommendCache
+    from app.schemas import RecommendedDish
+    from app.services import llm
+    from tests.test_publication_regressions import DOC, publish
+
+    publish(db)
+    monkeypatch.setattr("app.routers.recommend.ANTHROPIC_API_KEY", "mock")
+    answer = [
+        RecommendedDish(name=DOC.name, summary="同名", ingredients=["山药"], steps=["蒸熟"]),
+        RecommendedDish(name="蒸山药", summary="适用", ingredients=["山药"], steps=["蒸熟"]),
+    ]
+    with patch.object(llm, "run_realtime", return_value=answer):
+        body = client.post("/api/recommend", json={"ingredients": ["山药"]}).json()
+
+    assert [dish["name"] for dish in body["dishes"]] == ["蒸山药"]
+    assert db.query(RecommendCache).count() == 0
+
+
+def test_untrimmed_ai_answer_is_still_cached(client, db, monkeypatch):
+    from app.models import RecommendCache
+    from app.schemas import RecommendedDish
+    from app.services import llm
+
+    monkeypatch.setattr("app.routers.recommend.ANTHROPIC_API_KEY", "mock")
+    answer = [RecommendedDish(name="蒸山药", summary="适用", ingredients=["山药"], steps=["蒸熟"])]
+    with patch.object(llm, "run_realtime", return_value=answer):
+        body = client.post("/api/recommend", json={"ingredients": ["山药"]}).json()
+
+    assert [dish["name"] for dish in body["dishes"]] == ["蒸山药"]
+    assert db.query(RecommendCache).count() == 1

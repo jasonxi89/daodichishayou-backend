@@ -264,6 +264,7 @@ async def recommend_by_ingredients(
                 detail="AI service temporarily unavailable",
             ) from error
 
+    suggested_count = len(ai_dishes)
     ai_dishes=safe_suggestions(db,ai_dishes,req)
     if not ai_dishes and not local_dishes:
         raise HTTPException(422,"没有符合条件且可用的做法，请更换食材")
@@ -272,7 +273,9 @@ async def recommend_by_ingredients(
         dishes=local_dishes + ai_dishes,
         input_ingredients=req.ingredients,
     )
-    if is_cache_eligible:
+    # 被受管菜名筛掉一部分的结果不完整，缓存了会让这组食材七天内都只拿到残缺答案。
+    is_complete = len(ai_dishes) == suggested_count
+    if is_cache_eligible and is_complete:
         await asyncio.to_thread(
             store_recommendation_on_bind,
             bind,
