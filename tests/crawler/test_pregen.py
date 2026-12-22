@@ -183,3 +183,21 @@ def test_scheduled_pregeneration_swallows_job_errors():
         ),
     ):
         assert scheduled_pregeneration() == 0
+
+
+def test_run_pregeneration_skips_combos_answered_by_structured_recipes(db):
+    from app.crawler.pregen import run_pregeneration
+    from app.kitchen import library
+
+    library.install_starters(db)
+    calls: list[list[str]] = []
+
+    def generate(ingredients, *args, **kwargs):
+        calls.append(list(ingredients))
+        return [_dish("-".join(ingredients))]
+
+    with patch("app.crawler.pregen.generate_dishes_via_llm", generate):
+        run_pregeneration(db, budget=465)
+
+    assert ["番茄", "鸡蛋"] not in calls
+    assert 0 < len(calls) < 465

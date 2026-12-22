@@ -10,6 +10,7 @@ from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Session
 
 from app.config import CLAUDE_MODEL, PREGEN_DAILY_BUDGET
+from app.kitchen.matching import match_pantry
 from app.models import RecommendCache
 from app.routers.recommend import generate_dishes_via_llm, make_cache_key
 from app.schemas import IngredientRecommendResponse
@@ -122,6 +123,10 @@ def run_pregeneration(
     for ingredients in iter_preset_combos():
         if attempts >= max(0, budget):
             break
+
+        # 接口先查结构化配方，命中就不读缓存，为这种组合预生成是白花调用。
+        if match_pantry(db, ingredients, _CACHE_COUNT):
+            continue
 
         now = datetime.now(timezone.utc)
         cache_key = make_cache_key(ingredients, _CACHE_COUNT)
