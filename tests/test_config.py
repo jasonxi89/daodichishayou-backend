@@ -15,7 +15,8 @@ def reload_config(monkeypatch):
 
 def test_database_url_default(monkeypatch, reload_config):
     monkeypatch.delenv("DATABASE_URL", raising=False)
-    assert reload_config().DATABASE_URL.endswith("/data/food_trends.db")
+    # Windows 下默认路径用反斜杠，只比较路径的最后两段
+    assert reload_config().DATABASE_URL.replace("\\", "/").endswith("/data/food_trends.db")
 
 
 def test_crawl_interval_default():

@@ -33,7 +33,7 @@ def install_starters(db: Session) -> int:
     """Insert only missing stable keys. Never refresh over the owner's edits."""
     known = set(db.scalars(select(Recipe.source_url).where(Recipe.list_source == "builtin")))
     count = 0
-    for data in json.loads(SEED_FILE.read_text()):
+    for data in json.loads(SEED_FILE.read_text(encoding="utf-8")):
         doc = Document.model_validate(data)
         key = "builtin:" + doc.name
         if key in known:
