@@ -9,26 +9,31 @@ from app.models import Recipe, RecipeAlias, RecipeRevision
 
 class Catalog:
     def __init__(self, db: Session):
-        # Retain old public names even when a row was renamed, disabled or restored.
+        # A name stays retired only when the row that gave it up had published it itself:
+        # as a reviewed dish, or as the builtin entry. Unreviewed duplicates own no name,
+        # and an alias taken off a live dish is free again.
         retired: dict[str, str] = {}
+        published: dict[int, str] = {}
 
         def retire(value):
             if isinstance(value, str) and normalize(value):
                 retired[normalize(value)] = value
 
-        for payload, present in db.execute(
-            select(RecipeRevision.payload, Recipe.name)
+        for item_id, payload, present in db.execute(
+            select(RecipeRevision.recipe_id, RecipeRevision.payload, Recipe.name)
             .join(Recipe, Recipe.id == RecipeRevision.recipe_id)
             .where(RecipeRevision.action.in_(("approve", "feature", "restore", "baseline")))
+            .order_by(RecipeRevision.recipe_id, RecipeRevision.revision)
         ):
             version = parse(payload, {})
-            if isinstance(version, dict) and version.get("state") in PUBLIC:
-                old = version.get("document")
-                if isinstance(old, dict):
-                    if normalize(old.get("name")) != normalize(present):
-                        retire(old.get("name"))
-                    for alias in old.get("aliases") if isinstance(old.get("aliases"), list) else []:
-                        retire(alias)
+            state = version.get("state") if isinstance(version, dict) else None
+            if state not in PUBLIC:
+                continue
+            published[item_id] = state
+            old = version.get("document")
+            if state in REVIEWED and isinstance(old, dict):
+                if normalize(old.get("name")) != normalize(present):
+                    retire(old.get("name"))
 
         self.active: dict[str, int] = {}
         current: set[str] = set()
@@ -54,9 +59,11 @@ class Catalog:
             aliases = meta.get("aliases") if isinstance(meta, dict) else None
             aliases = [n for n in aliases if isinstance(n, str)] if isinstance(aliases, list) else []
             if state == "hidden":
-                retire(name)
-                for alias in aliases:
-                    retire(alias)
+                was_reviewed = published.get(item_id) in REVIEWED
+                is_builtin = (url or "").startswith("builtin:")
+                given_up = [name, *aliases] if was_reviewed else [name] if is_builtin else []
+                for label in given_up:
+                    retire(label)
             elif state in REVIEWED:
                 registered.add(item_id)
                 for label in (name, *aliases):
