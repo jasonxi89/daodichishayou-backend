@@ -99,10 +99,12 @@ INVALID = re.compile(
 DANGER = re.compile(
     r"(生吃|生食|半生|三分熟|五分熟).{0,6}(猪肉|鸡肉|鸡胸|鸡腿|豆角|四季豆|肉馅)|"
     r"(鸡肉|鸡胸|鸡腿|猪肉|肉馅|四季豆|豆角).{0,10}(生吃|半生|三分熟|五分熟|生拌)|"
-    r"油烧至冒烟|生拌(四季豆|豆角)|野生蘑菇|河豚|发芽土豆|生鸡肉刺身|新鲜黄花菜直接|生腌(虾|蟹)"
+    r"生拌(四季豆|豆角)|野生蘑菇|河豚|发芽土豆|生鸡肉刺身|新鲜黄花菜直接|生腌(虾|蟹)"
 )
+# 油泼类家常做法常这样写。只在审核发布时要求改写，不拦实时生成的步骤。
+SMOKING_OIL = re.compile(r"油烧至冒烟")
 MAIN_GROUPS = {
-    "鸡肉": ("鸡肉", "鸡腿", "鸡胸", "鸡块", "鸡翅", "鸡丁", "整鸡", "鸡柳", "鸡排", "鸡全翅"),
+    "鸡肉": ("鸡肉", "鸡腿", "鸡胸", "鸡块", "鸡翅", "鸡丁", "整鸡", "鸡柳", "鸡排", "鸡全翅", "鸡爪", "鸡脚"),
     "牛肉": ("牛肉", "牛腩", "牛排", "牛腱", "肥牛", "牛里脊", "牛肋条", "牛尾", "牛腱子"),
     "鸡蛋": ("鸡蛋", "全蛋", "蛋液", "蛋清", "蛋黄", "蛋白", "土鸡蛋"),
     "花生": ("花生",),
@@ -128,13 +130,16 @@ MAIN_GROUPS = {
         "排骨",
         "后腿肉",
         "猪肩",
+        "猪蹄",
+        "猪肘",
+        "猪手",
     ),
 }
 
 
 def missing_mains(doc: Document) -> list[str]:
-    body = " ".join([doc.name, *(_CAUTION.sub("", step) for step in doc.steps)])
-    compounds = r"花生油|花生酱|番茄酱|豆腐乳|鸡肉粉|牛肉粉调味料|杏仁油"
+    body = " ".join([doc.name, *(defuse(step) for step in doc.steps)])
+    compounds = r"花生油|花生酱|番茄酱|番茄沙司|豆腐乳|鸡肉粉|牛肉粉调味料|牛肉酱|牛奶糖|土豆淀粉|杏仁油"
     body = re.sub(compounds, "", body)
     names = re.sub(compounds, "", " ".join(i.name for i in doc.ingredients))
     return [
@@ -144,11 +149,59 @@ def missing_mains(doc: Document) -> list[str]:
     ]
 
 
-# Remove only the specifically negated phrase. A warning must not mask a later instruction.
-_CAUTION = re.compile(
-    r"(?:不要|不可|切忌|避免|禁止|严禁|勿用|勿食|不能|勿|不得|不宜|切勿)"
-    r"(?:将|把|让|食用|使用)?(?:油烧至冒烟|发芽土豆|野生蘑菇|生吃|半生|生食|生拌|三分熟|五分熟|生腌)"
+# 安全提醒和危险做法用的是同一批词，所以按分句判断：只有在提醒它的那个分句里，
+# 这个词才不算数。同一步骤里其他分句照常检查，提醒不能替后面的做法开脱。
+_HAZARD = re.compile(
+    r"油烧至冒烟|发芽土豆|野生蘑菇|河豚|新鲜黄花菜直接|生吃|生食|生拌|生腌|半生|三分熟|五分熟"
 )
+_NEGATION = (
+    r"(?:不要|不可以|不可|不能|不宜|不得|不许|不应|不准|没有|勿|忌|避免|防止|谨防|以免|以防|禁止|严禁|杜绝"
+    r"|(?<![特分区个级离辨识鉴告差类])别)"
+)
+_WARNED_BEFORE = re.compile(_NEGATION + r".{0,10}$")
+_WARNED_AFTER = re.compile(r"^.{0,6}?" + _NEGATION + r"(?:再|直接)?(?:吃|食|用|采|买|选|入菜|入口|下锅)")
+# 「不要炒太久半生即可」这类句子里否定管的是别的动作，危险词后面跟着认可，不能当提醒。
+_APPROVED_AFTER = re.compile(
+    r"^.{0,2}(?:即可|就行|就好|就可以|就能|也行|也可以|为佳|为宜|更嫩|最嫩|最好(?![不别勿]))"
+)
+_TOXICITY = re.compile(
+    r"有毒|中毒|毒素|毒性|皂[苷甙]|龙葵|致病|致癌|有害|危险|不安全|拉肚子|腹泻|呕吐|寄生虫|细菌|沙门"
+)
+_CLAUSE = re.compile(r"[^，。；！？,.;!?\n]+")
+_BLANK = "□"
+
+
+def _is_warned(clause: str, hazard: re.Match) -> bool:
+    following = clause[hazard.end() :]
+    if _APPROVED_AFTER.match(following):
+        return False
+    return bool(
+        _WARNED_BEFORE.search(clause[: hazard.start()])
+        or _WARNED_AFTER.match(following)
+        or _TOXICITY.search(clause)
+    )
+
+
+def defuse(step: str) -> str:
+    """Blank each hazard word inside the clause that warns against it."""
+
+    def blank_warned(clause: re.Match) -> str:
+        text = clause.group()
+        return _HAZARD.sub(
+            lambda hazard: _BLANK if _is_warned(text, hazard) else hazard.group(), text
+        )
+
+    return _CLAUSE.sub(blank_warned, step)
+
+
+def _has_risk(doc: Document, *, strict: bool) -> bool:
+    texts = [doc.name, *(i.name for i in doc.ingredients), *(defuse(step) for step in doc.steps)]
+    patterns = (DANGER, SMOKING_OIL) if strict else (DANGER,)
+    return any(pattern.search(text) for pattern in patterns for text in texts)
+
+
+# 汤水按升计很常见，不按「单项过量」处理。
+_WATER = re.compile(r"(?:清|开|温|冷|热|凉|饮用|纯净|矿泉)?水|高汤|骨汤|清汤")
 _RAW = re.compile(r"鸡胸|鸡腿|鸡肉|鸡翅|整鸡|猪肉|肉馅|肉末|五花肉|猪里脊|排骨|肉丝|梅花肉|前腿肉")
 _COOKED = re.compile(
     r"熟透|全熟|熟制|彻底煮熟|完全熟|[烧烤炒煎煮蒸炸焖炖卤煨烫]熟|中心温度[^。，]{0,15}(?:7[1-9]|[89]\d)"
@@ -170,9 +223,7 @@ def problems(doc: Document, *, strict: bool = False) -> list[str]:
     values = [i.name for i in doc.ingredients] + doc.steps
     if any(not re.search(r"[一-鿿A-Za-z]", v) or INVALID.match(v) for v in values):
         issues.append("含占位符")
-    if any(DANGER.search(v) for v in [doc.name, *(i.name for i in doc.ingredients)]) or any(
-        DANGER.search(_CAUTION.sub("", step)) for step in doc.steps
-    ):
+    if _has_risk(doc, strict=strict):
         issues.append("有高风险食材或未熟做法，需修改")
     if any(re.match(r"^(?:[-−负]|0+(?:\.0+)?(?:\s*[^.\d]|$))", i.amount) for i in doc.ingredients):
         issues.append("用量应为正数")
@@ -185,6 +236,8 @@ def problems(doc: Document, *, strict: bool = False) -> list[str]:
         if absent:
             issues.append("菜名或步骤提到未列的主料：" + "、".join(absent))
         for ingredient in doc.ingredients:
+            if _WATER.fullmatch(ingredient.name):
+                continue
             match = re.match(r"(\d+(?:\.\d+)?)\s*(克|g|勺)", ingredient.amount, re.I)
             if match and float(match[1]) / (doc.servings or 1) >= (100 if match[2] == "勺" else 1000):
                 issues.append("用量过大，请按家用份量核对")
